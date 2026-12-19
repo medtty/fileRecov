@@ -1,0 +1,26 @@
+# build output
+/target/
+
+# local test runs: recovered files and reports (may contain personal data)
+/sd_test*/
+/recovered/
+undelete_report.csv
+recover_report.csv
+*.img
+*.img.map
+
+# app settings and logs written next to the exe
+frecov-settings.txt
+frecov-log-*.txt
+
+# editor / tool state
+/.claude/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# large design exports (kept locally, not part of the source)
+/docs/*.zip
+/docs/*.html

@@ -1,0 +1,67 @@
+[package]
+name = "frecov"
+version = "0.1.0"
+edition = "2021"
+description = "Open-source file recovery: NTFS/FAT/exFAT undelete, file carving, disk imaging and repair of damaged files"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/medtty/fileRecov"
+keywords = ["recovery", "undelete", "carving", "forensics", "exfat"]
+categories = ["command-line-utilities", "filesystem"]
+exclude = ["docs/", ".github/", "assets/make_logo.py", "assets/logo/"]
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:winit", "dep:rfd", "dep:image", "dep:egui-phosphor", "dep:raw-window-handle", "dep:windows", "dep:windows-core"]
+
+[[bin]]
+name = "frecov"
+path = "src/main.rs"
+
+[[bin]]
+name = "frecov-gui"
+path = "src/bin/frecov-gui/main.rs"
+required-features = ["gui"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+memchr = "2"
+crc32fast = "1.5"
+miniz_oxide = "0.8"
+eframe = { version = "0.38", optional = true, default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow"] }
+winit = { version = "0.30", optional = true, default-features = true }
+egui-phosphor = { version = "0.15", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+rfd = { version = "0.18", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "tiff"] }
+
+# GUI previews: PDF pages, video frames, HEIC/RAW through the codecs Windows has.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage_Streams",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+] }
+# the COM `#[implement]` macro expands to paths in windows-core
+windows-core = { version = "0.62", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+fatfs = "0.3"
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+jpeg-encoder = "0.7"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
