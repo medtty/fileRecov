@@ -808,8 +808,12 @@ pub(crate) fn looks_whole(j: &Jpeg, data: &[u8]) -> bool {
         }
     }
     let first = (j.data.next_multiple_of(512) - j.data) as usize;
-    body.get(first..)
-        .is_none_or(|b| b.chunks_exact(512).all(|s| s.iter().any(|&x| x != 0)))
+    body.get(first..).is_none_or(|b| {
+        b.as_chunks::<512>()
+            .0
+            .iter()
+            .all(|s| s.iter().any(|&x| x != 0))
+    })
 }
 
 /// Where in `data` a join to another JPEG's picture data probably is, when `data`

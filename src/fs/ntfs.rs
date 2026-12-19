@@ -175,7 +175,9 @@ fn parse_record(rec: &mut [u8]) -> Option<Rec> {
                 let ns = *v.get(65)?;
                 let units: Vec<u16> = v
                     .get(66..66 + nl * 2)?
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 let fname = FName {

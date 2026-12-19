@@ -348,8 +348,10 @@ pub(crate) fn video_frame(
                 let row = std::slice::from_raw_parts(base.offset(y * pitch), (aw * 4) as usize);
                 let o = (y as usize) * (aw as usize) * 4;
                 for (d, s) in px[o..o + (aw as usize) * 4]
-                    .chunks_exact_mut(4)
-                    .zip(row.chunks_exact(4))
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<4>().0.iter())
                 {
                     // BGRX -> RGBA
                     d.copy_from_slice(&[s[2], s[1], s[0], 255]);

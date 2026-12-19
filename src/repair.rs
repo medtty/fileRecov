@@ -189,7 +189,7 @@ pub fn salvage(ext: &str, d: &[u8]) -> Option<Fixed> {
 fn zero_blocks(d: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut first = None;
     let mut total = 0;
-    for (i, b) in d.chunks_exact(4096).enumerate() {
+    for (i, b) in d.as_chunks::<4096>().0.iter().enumerate() {
         if i * 4096 >= from && b.iter().all(|&x| x == 0) {
             first.get_or_insert(i * 4096);
             total += 4096;

@@ -90,7 +90,9 @@ pub fn open(src: &dyn Source) -> Result<ExFat<'_>> {
     // The allocation bitmap is described by a 0x81 entry in the root directory.
     let root = fs.read_chain(g.root, None);
     let bm = root
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .take_while(|e| e[0] != 0)
         .find(|e| e[0] == 0x81)
         .map(|e| (le32(e, 20), le64(e, 24)));
@@ -146,7 +148,12 @@ fn ts_to_unix(ts: u32, utc_off: u8) -> Option<i64> {
 
 /// Parse a directory's raw entries into files and folders (live and deleted).
 fn parse_dir(buf: &[u8]) -> Vec<Entry> {
-    let ents: Vec<&[u8]> = buf.chunks_exact(32).collect();
+    let ents: Vec<&[u8]> = buf
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|e| e.as_slice())
+        .collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < ents.len() {
@@ -181,7 +188,7 @@ fn parse_dir(buf: &[u8]) -> Vec<Entry> {
             if e[0] != if deleted { 0x41 } else { 0xC1 } {
                 break;
             }
-            for c in e[2..32].chunks_exact(2) {
+            for c in e[2..32].as_chunks::<2>().0.iter() {
                 if units.len() < name_len {
                     units.push(u16::from_le_bytes([c[0], c[1]]));
                 }
@@ -241,8 +248,10 @@ impl<'a> ExFat<'a> {
         let v = cache.entry(blk).or_insert_with(|| {
             let mut raw = vec![0u8; (FAT_BLOCK * 4) as usize];
             read_tolerant(self.src, self.g.fat_off + blk * FAT_BLOCK * 4, &mut raw);
-            raw.chunks_exact(4)
-                .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|x| u32::from_le_bytes(*x))
                 .collect()
         });
         v[(c as u64 % FAT_BLOCK) as usize]
@@ -543,7 +552,7 @@ mod tests {
             let sum = set_checksum(&s);
             s[2..4].copy_from_slice(&sum.to_le_bytes());
             if deleted {
-                for e in s.chunks_exact_mut(32) {
+                for e in s.as_chunks_mut::<32>().0.iter_mut() {
                     e[0] &= 0x7F;
                 }
             }

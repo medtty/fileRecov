@@ -250,7 +250,9 @@ fn gpt(src: &dyn Source) -> Vec<Partition> {
             }
             let name: String = char::decode_utf16(
                 e[56..128]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .take_while(|&c| c != 0),
             )

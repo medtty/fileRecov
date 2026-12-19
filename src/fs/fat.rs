@@ -187,7 +187,7 @@ fn lfn_checksum(short: &[u8; 11]) -> u8 {
 fn parse_dir(buf: &[u8]) -> Vec<Raw> {
     let mut out = Vec::new();
     let mut lfn: Vec<(u8, Vec<u16>)> = Vec::new();
-    for e in buf.chunks_exact(32) {
+    for e in buf.as_chunks::<32>().0.iter() {
         if e[0] == 0 {
             break;
         }
@@ -560,7 +560,7 @@ impl<'a> Fat<'a> {
             if matches!(loc, Loc::Contig(_)) {
                 // A folder starts with its "." entry (possibly after LFN entries); if not,
                 // the deleted folder's cluster was reused.
-                let first = buf.chunks_exact(32).find(|e| e[11] != 0x0F);
+                let first = buf.as_chunks::<32>().0.iter().find(|e| e[11] != 0x0F);
                 if !first.is_some_and(|e| e.starts_with(b".          ")) {
                     continue;
                 }

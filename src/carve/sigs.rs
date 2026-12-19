@@ -692,7 +692,9 @@ fn ole(r: &mut Reader, s: u64, lim: u64) -> Option<Hit> {
             let nl = (r.u16le(off + 64)? as usize).min(64);
             let raw = r.get(off, nl)?.to_vec();
             let name: String = char::decode_utf16(
-                raw.chunks_exact(2)
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]])),
             )
             .map(|c| c.unwrap_or('?'))

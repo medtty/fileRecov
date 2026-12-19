@@ -30,7 +30,9 @@ pub fn parse_info(b: &[u8]) -> Option<RecycleInfo> {
     let size = u64_at(8)?;
     let ft = u64_at(16)?;
     let utf16 = |s: &[u8]| -> Vec<u16> {
-        s.chunks_exact(2)
+        s.as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect()
     };
