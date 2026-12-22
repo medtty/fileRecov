@@ -147,10 +147,6 @@ impl jpegfrag::Grid for Grids<'_> {
         let (b, c) = self.at(at);
         b + (at - b).div_ceil(c) * c
     }
-    fn prev_boundary(&self, at: u64) -> u64 {
-        let (b, c) = self.at(at);
-        b + (at - b) / c * c
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,9 +207,25 @@ fn span(src: &dyn Source, at: u64, chunk: &[u8], off: u64, len: usize) -> Vec<u8
     v
 }
 
+/// How far before and after a file its other pieces are looked for: close by first,
+/// then as far as is sensible.
+const NEAR: (u64, u64) = (4 << 20, 16 << 20);
+const FAR: (u64, u64) = (48 << 20, 80 << 20);
+const VIDEO_WINDOW: u64 = 256 << 20;
+
+/// What `jpeg_pieces` found out about a photo.
+struct Photo {
+    size: u64,
+    /// The pieces after the first.
+    more: Vec<(u64, u64)>,
+    /// Decoded, or passed the quick test: its clusters belong to no other photo.
+    sound: bool,
+}
+
 /// Check the JPEG at `off` by decoding it, and rebuild it from pieces when its data
-/// runs into something else. `hit` is the size the structure walk found. Returns the
-/// size and the pieces after the first, or None to reject it.
+/// runs into something else. `hit` is the size the structure walk found. None rejects
+/// it.
+#[allow(clippy::too_many_arguments)]
 fn jpeg_pieces(
     r: &mut Reader,
     off: u64,
@@ -221,55 +233,65 @@ fn jpeg_pieces(
     hit: Option<u64>,
     read: &dyn Fn(u64, usize) -> Vec<u8>,
     grid: &dyn jpegfrag::Grid,
+    taken: &Taken,
     decode_all: bool,
-) -> Option<(u64, Vec<(u64, u64)>)> {
+) -> Option<Photo> {
     use jpegfrag::End;
-    let keep = hit.map(|n| (n, Vec::new()));
+    let photo = |size, sound| Photo {
+        size,
+        more: Vec::new(),
+        sound,
+    };
+    let keep = hit.map(|n| photo(n, false));
     let Some(j) = jpegfrag::parse(r, off, lim) else {
         return keep;
     };
     let d = j.data;
-    let whole = |n: usize| Some((d + n as u64 - off, Vec::new()));
-    let mut bad = None;
     if let Some(n) = hit.filter(|&n| off + n > d) {
         let data = read(d, (off + n - d) as usize);
         // decoding is slow next to reading: only photos that look wrong are decoded
         if !decode_all && jpegfrag::looks_whole(&j, &data) {
-            return keep;
+            return Some(photo(n, true));
         }
-        match jpegfrag::check(&j, &data) {
-            End::Ok(n) => return whole(n),
-            End::Bad(x) => {
-                // no error until the end: joined with another photo's picture data,
-                // which decodes too; the join shows in the brightness values
-                let near_end = x + (64 << 10) > data.len();
-                let hidden = near_end.then(|| jpegfrag::hidden_join(&j, &data)).flatten();
-                bad = Some(hidden.unwrap_or(x))
-            }
-            End::More => return keep,
+        if let End::Ok(n) = jpegfrag::check(&j, &data) {
+            return Some(photo(d + n as u64 - off, true));
         }
     }
-    // how far after the picture data starts the rest of the photo is looked for
-    for window in [4u64 << 20, 48 << 20] {
-        let data = read(d, lim.min(d + window).saturating_sub(d) as usize);
-        let at = match bad {
-            Some(x) => x,
-            None => match jpegfrag::check(&j, &data) {
-                End::Ok(n) => return whole(n),
-                End::Bad(x) => x,
-                End::More => continue,
-            },
+    let free = |a: u64| !taken.has(a);
+    for (before, after) in [NEAR, FAR] {
+        let base = grid.next_boundary(off.saturating_sub(before)).min(off);
+        let end = r.len().min(d + after);
+        let win = jpegfrag::Window {
+            data: &read(base, (end - base) as usize),
+            base,
+            grid,
+            free: &free,
         };
-        let more_to_read = (data.len() as u64) < lim - d && window < 48 << 20;
-        if more_to_read && at + (1 << 20) > data.len() {
-            continue; // the error is near the end of what was read
+        if let Some(p) = jpegfrag::rebuild(&j, off, &win) {
+            return Some(Photo {
+                size: p.iter().map(|x| x.1).sum(),
+                more: p[1..].to_vec(),
+                sound: true,
+            });
         }
-        return match jpegfrag::rebuild(&j, off, &data, at, grid) {
-            Some(p) => Some((p.iter().map(|x| x.1).sum(), p[1..].to_vec())),
-            None => keep,
-        };
     }
     keep
+}
+
+/// Parts of the disk that belong to files found whole.
+#[derive(Default)]
+struct Taken(std::collections::BTreeMap<u64, u64>);
+
+impl Taken {
+    fn add(&mut self, f: &Found) {
+        for (at, n) in f.pieces() {
+            let end = self.0.entry(at).or_default();
+            *end = (*end).max(at + n);
+        }
+    }
+    fn has(&self, a: u64) -> bool {
+        self.0.range(..=a).next_back().is_some_and(|(_, &e)| a < e)
+    }
 }
 
 fn wanted(types: &[String], sig: &Sig) -> bool {
@@ -370,6 +392,7 @@ pub fn scan(
     let grids = Grids(&opts.grids);
     // two-piece camera videos: starts without an index, and indexes on their own
     let pair_videos = opts.fragments && sigs.iter().any(|s| s.id == "mp4");
+    let mut taken = Taken::default();
     let mut heads: Vec<mp4pair::Head> = Vec::new();
     let mut moovs: Vec<mp4pair::Moov> = Vec::new();
     let mut videos: Vec<(u64, u64)> = Vec::new();
@@ -472,17 +495,23 @@ pub fn scan(
                 let mut next = pos + limit;
                 let mut i = 0u64;
                 let mut preloaded = false;
-                'chunk: while i < limit {
-                    let at = i as usize;
-                    let head = &data[at..(at + PAD).min(n)];
-                    if pair_videos {
-                        if let Some(size) = mp4pair::moov_at(head) {
+                if pair_videos {
+                    // the index follows the video data, at any byte
+                    for k in memchr::memmem::find_iter(data, b"moov") {
+                        let Some(k) = k.checked_sub(4).filter(|&k| (k as u64) < limit) else {
+                            continue;
+                        };
+                        if let Some(size) = mp4pair::moov_at(&data[k..]) {
                             moovs.push(mp4pair::Moov {
-                                offset: pos + i,
+                                offset: pos + k as u64,
                                 size,
                             });
                         }
                     }
+                }
+                'chunk: while i < limit {
+                    let at = i as usize;
+                    let head = &data[at..(at + PAD).min(n)];
                     if !pre.maybe(head) {
                         i += stride;
                         continue;
@@ -509,13 +538,24 @@ pub fn scan(
                                 hit.map(|h| h.size),
                                 &read,
                                 &grids,
+                                &taken,
                                 opts.decode_all,
                             )
-                            .map(|(size, more)| (size, "jpg", more))
+                            .map(|p| (p.size, "jpg", p.more, p.sound))
+                        } else if let Some(h) = hit {
+                            // the boxes are in place; are the frames?
+                            let pieces = (pair_videos && sig.id == "mp4")
+                                .then(|| {
+                                    let w = VIDEO_WINDOW;
+                                    mp4pair::recheck(&mut reader, off, h.size, h.ext, &grids, w)
+                                })
+                                .flatten();
+                            let more = pieces.map_or(Vec::new(), |p| p[1..].to_vec());
+                            Some((h.size, h.ext, more, false))
                         } else {
-                            hit.map(|h| (h.size, h.ext, Vec::new()))
+                            None
                         };
-                        let Some((size, ext, more)) = got else {
+                        let Some((size, ext, more, sound)) = got else {
                             if pair_videos && sig.id == "mp4" {
                                 if let Some(brand) = reader.arr::<4>(off + 8) {
                                     let ext = sigs::mp4_ext(&brand);
@@ -537,6 +577,9 @@ pub fn scan(
                         };
                         on_found(&f)?;
                         st.found += 1;
+                        if sound {
+                            taken.add(&f);
+                        }
                         if sig.id == "mp4" {
                             videos.push((off, off + size));
                         }
@@ -575,40 +618,45 @@ pub fn scan(
     if !stopped && !heads.is_empty() {
         // indexes inside complete videos belong to those
         moovs.retain(|m| !videos.iter().any(|v| (v.0..v.1).contains(&m.offset)));
-        let read = |m: &mp4pair::Moov| {
-            let mut b = vec![0u8; m.size as usize];
-            let (got, bad) = read_tolerant(src, m.offset, &mut b);
-            (got == b.len() && bad == 0).then_some(b)
-        };
-        let indexes: Vec<(mp4pair::Moov, Option<Vec<u8>>)> =
-            moovs.iter().map(|m| (*m, read(m))).collect();
-        let spans: Vec<_> = indexes
+        let mut r = Reader::new(src);
+        let spans: Vec<_> = moovs
             .iter()
-            .map(|(m, b)| (*m, b.as_deref().and_then(mp4pair::span)))
+            .map(|m| {
+                let b = mp4pair::read_index(&mut r, m.offset, m.size);
+                (*m, b.as_deref().and_then(mp4pair::span))
+            })
             .collect();
         let grids = Grids(&opts.grids);
-        let mut r = Reader::new(src);
-        let mut used = vec![false; indexes.len()];
+        let mut used = vec![false; spans.len()];
         for h in &heads {
             if !(opts.types.is_empty() || opts.types.iter().any(|t| t == "mp4" || t == h.ext)) {
                 continue;
             }
-            for i in mp4pair::candidates(h, &spans) {
+            for i in mp4pair::candidates(h, &spans, &grids) {
                 if used[i] {
                     continue;
                 }
-                let (m, Some(b)) = &indexes[i] else { continue };
+                let m = spans[i].0;
+                let Some(b) = mp4pair::read_index(&mut r, m.offset, m.size) else {
+                    continue;
+                };
                 // video samples can be checked where they are and followed across
                 // fragments; without a video track only an exact match is trusted
-                let mut pieces = match mp4pair::video(b) {
-                    Some(v) => match mp4pair::assemble(&mut r, h, &v, &grids, 256 << 20) {
-                        Some(p) => p,
-                        None => continue,
-                    },
+                let mut pieces = match mp4pair::video(&b) {
+                    Some(v) => {
+                        let at = Some(m.offset);
+                        match mp4pair::assemble(&mut r, h, &v, at, &grids, VIDEO_WINDOW) {
+                            Some(p) => p,
+                            None => continue,
+                        }
+                    }
                     None if spans[i].1.map(|s| s.1) == Some(h.end) => vec![(h.offset, h.end)],
                     None => continue,
                 };
-                pieces.push((m.offset, m.size));
+                match pieces.last_mut() {
+                    Some(p) if p.0 + p.1 == m.offset => p.1 += m.size,
+                    _ => pieces.push((m.offset, m.size)),
+                }
                 used[i] = true;
                 on_found(&Found {
                     offset: h.offset,

@@ -443,6 +443,96 @@ fn video_data_in_pieces_is_followed() {
 
 /// `cargo test --release --test fragments -- --ignored --nocapture`
 #[test]
+fn jpeg_piece_before_the_first_one_is_found() {
+    const C: usize = 4096;
+    let p = photo(81);
+    let mut disk = vec![0u8; 4 << 20];
+    Rng(82).fill(&mut disk[..]);
+    // the middle of the photo sits before its start
+    let pieces = [(60 * C, 5 * C), (20 * C, 6 * C), (90 * C, p.len() - 11 * C)];
+    lay(&mut disk, &p, &pieces);
+    let (src, got) = scan(disk, true);
+    let f = got.iter().find(|f| f.offset == 60 * C as u64);
+    let f = f.expect("photo");
+    assert_eq!(as_pieces(f), pieces);
+    assert_eq!(extracted(&src, f), p);
+}
+
+#[test]
+fn video_in_pieces_out_of_order_with_its_index_attached() {
+    // the usual layout: the index follows the last frame at any byte, not on a cluster
+    const C: usize = 4096;
+    let (head, moov) = h264_clip();
+    let clip = [head, moov].concat();
+    let mut disk = vec![0u8; 4 << 20];
+    let (n1, n2) = (7 * C, 9 * C);
+    let pieces = [
+        (200 * C, n1),
+        (100 * C, n2),
+        (300 * C, clip.len() - n1 - n2),
+    ];
+    lay(&mut disk, &clip, &pieces);
+    let (src, got) = scan(disk, true);
+    let f = got.iter().find(|f| f.offset == 200 * C as u64);
+    let f = f.expect("video");
+    assert_eq!(as_pieces(f), pieces);
+    assert_eq!(extracted(&src, f), clip);
+}
+
+/// Scan a split `file` with random wrong bytes in it: any result will do, as long as
+/// it stays on the disk.
+fn scan_corrupted(file: &[u8], seed: u64) {
+    const C: usize = 4096;
+    let mut rng = Rng(seed);
+    let mut below = |n: usize| (0..4).fold(0, |a, _| a << 8 | rng.next() as usize) % n;
+    for round in 0..20 {
+        let mut disk = vec![0u8; 1 << 20];
+        let mut f = file.to_vec();
+        // headers and the index are where wrong values do the most harm
+        for _ in 0..1 + below(6) {
+            let at = match below(3) {
+                0 => below(700),
+                1 => f.len() - 1 - below(700),
+                _ => below(f.len()),
+            };
+            f[at] = [0, 0xFF, 0x7F, below(256) as u8][below(4)];
+        }
+        let n = (1 + below(8)) * C;
+        let pieces = [(16 * C, n), (16 * C + n + 3 * C, f.len() - n)];
+        lay(&mut disk, &f, &pieces);
+        let decode_all = round % 2 == 0;
+        let (src, got) = scan_with(
+            disk,
+            Opts {
+                decode_all,
+                ..Default::default()
+            },
+        );
+        for f in &got {
+            for (at, n) in f.pieces() {
+                assert!(at + n <= src.0.len() as u64, "round {round}: {f:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn corrupt_jpeg_does_not_panic() {
+    scan_corrupted(&photo(91), 93);
+}
+
+#[test]
+fn corrupt_progressive_jpeg_does_not_panic() {
+    scan_corrupted(&progressive_photo(92), 94);
+}
+
+#[test]
+fn corrupt_video_does_not_panic() {
+    let (head, moov) = h264_clip();
+    scan_corrupted(&[head, moov].concat(), 95);
+}
+
+#[test]
 #[ignore]
 fn speed_of_checking_photos() {
     let photos: Vec<Vec<u8>> = (0..8).map(|i| photo(100 + i)).collect();
@@ -453,12 +543,22 @@ fn speed_of_checking_photos() {
             disk.resize(disk.len().div_ceil(4096) * 4096, 0);
         }
     }
-    for fragments in [false, true] {
+    for (fragments, decode_all) in [(false, false), (true, false), (true, true)] {
+        let src = MemSource(disk.clone());
+        let opts = Opts {
+            fragments,
+            decode_all,
+            ..Default::default()
+        };
+        let mut found = 0;
         let t = std::time::Instant::now();
-        let (_, got) = scan(disk.clone(), fragments);
+        let count = |_: &carve::Found| {
+            found += 1;
+            Ok(())
+        };
+        carve::scan(&src, &opts, count, |_| {}).unwrap();
         println!(
-            "fragments {fragments}: {} photos, {} MiB in {:?}",
-            got.len(),
+            "fragments {fragments}, decode all {decode_all}: {found} photos, {} MiB in {:?}",
             disk.len() >> 20,
             t.elapsed()
         );

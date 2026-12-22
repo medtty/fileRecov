@@ -29,14 +29,15 @@ First public version.
 - Desktop GUI with live dashboard, disk map, preview, settings and activity log
 - Windows shadow copies as sources (administrator): `frecov drives` lists them, `shadow3`
   opens one, and a quick scan of it lists files gone from the live volume
-- Deep scan rebuilds files stored in pieces. JPEG photos, baseline and progressive,
-  with or without restart markers, are validated by decoding the Huffman data and put
-  back from up to 8 pieces (cut points on cluster boundaries, backtracking, a decode
-  budget that grows with the photo). Camera videos are joined with a `moov` index found
-  elsewhere; for H.264/HEVC every sample's NAL chain is checked and the data is followed
-  across fragments. A cheap check keeps the cost low (256 MiB of photos: 0.20 s
-  without, 0.29 s with). `--whole-only` and a setting turn it off; `--decode-all` and
-  "Decode every photo" also find a photo joined with the middle of another photo
+- Deep scan rebuilds files stored in pieces, in any order on the disk. JPEG photos,
+  baseline and progressive, are decoded (Huffman data only) and put back from up to 16
+  pieces: cut points on cluster boundaries, joins judged by how well the brightness and
+  colour continue from the row above, backtracking, a decode budget. Videos are joined
+  with a `moov` index found at any byte; for H.264/HEVC every frame's NAL chain is
+  checked and the data is followed across pieces, including videos whose boxes look
+  whole. A cheap check keeps the cost low. `--whole-only` and a setting turn it off;
+  `--decode-all` and "Decode every photo" also find a photo joined with the middle of
+  another photo
 - Recycle Bin: `$R…` files get their original names and folders from their `$I` records
 - Deep scan: a first-byte prefilter and a read-ahead thread (stride 1 went from 129 s to
   3.9 s on a 2 GiB test image; sector stride 812 → 594 ms); smallest-file and

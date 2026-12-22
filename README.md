@@ -116,23 +116,23 @@ back. These are the things that still help:
 - **Files in pieces.** A deep scan normally assumes a file is stored in one run, but a
   file written into the gaps between other files is split. For JPEG photos (baseline
   and progressive, with or without restart markers), frecov decodes the picture data;
-  when it runs into other data, the cut is moved to a cluster boundary and the rest of
-  the photo is looked for further on, piece after piece (up to 8), keeping the result
-  only if the whole picture then decodes and ends exactly where it should. Camera
-  videos keep their index (`moov`) at the end; when it ended up away from the video
-  data, frecov finds it and checks that it describes that video. For H.264 and HEVC
-  video every frame is then checked where the index says it is, and where the frames
-  stop making sense the rest is looked for further on the disk, so videos in several
-  pieces come back too. Rebuilt files are marked with the offset of every piece.
-  Turn it off in Settings › Scanning or with `frecov carve --whole-only`.
+  where it stops making sense, the cut is moved to a cluster boundary and the clusters
+  around it, before and after, are tried as the next piece (up to 16). A piece fits if
+  the brightness and colour carry on from the row above, and the result is kept only if
+  the whole picture decodes and ends exactly where it should. For H.264 and HEVC video,
+  frecov finds the index (`moov`), checks every frame where the index says it is, and
+  where the frames stop making sense looks for the rest elsewhere on the disk. Rebuilt
+  files are marked with the offset of every piece. Turn it off in Settings › Scanning
+  or with `frecov carve --whole-only`.
 
-  What it can't do: a photo joined with the middle of another photo taken the same way
-  looks whole, so it is only found with **Decode every photo** (Settings › Scanning,
-  `--decode-all`), which is slower and finds the join by where the brightness of the
-  rows jumps. Pieces are looked for after the first one on the disk, not before it. A
-  video whose index is gone, or was never written because recording stopped
-  abruptly, can't be put back together this way. Tests use photos from two encoders
-  and a FAT volume fragmented by a real allocator, but no real fragmented card yet.
+  What it can't do: a photo joined with the middle of another photo can look whole, so
+  it is only found with **Decode every photo** (Settings › Scanning, `--decode-all`),
+  which decodes at about 70 MB/s. A cut inside a video frame can't always be placed
+  exactly, and a frame that lost a whole piece can't be repaired: a few frames may show
+  damage. A video whose index is gone, itself split, or never written because recording
+  stopped abruptly can't be put back together this way. Tested with photos and videos
+  from common encoders cut at random (`tests/stress.rs`) and a FAT volume fragmented by
+  a real allocator, but no real fragmented card yet.
 - **Videos without an index.** A video recovered without its end usually can't play,
   because players need the index stored there. The preview tells you when that is the
   case. The frames before the break are still in the file, and
@@ -191,8 +191,9 @@ frecov carve F:\rescue\card.img -o F:\rescue\carved
 
 **Known limits**
 
-- A deep scan reads each file as one continuous piece. Files that were stored in
-  fragments come out damaged; the repair step saves what it can.
+- Apart from JPEG photos and H.264/HEVC videos, a deep scan reads each file as one
+  continuous piece. Others that were stored in fragments come out damaged; the repair
+  step saves what it can.
 - On FAT, deleting a file erases the map of where its pieces were, so frecov assumes
   they are in one run. On FAT32 it also tries skipping over files that are still there,
   and keeps that layout when the file's own structure (MP4, ZIP/Office, JPEG, PNG, PDF)

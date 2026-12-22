@@ -7,14 +7,15 @@
 //! Baseline and progressive JPEGs are both decoded; progressive refinement scans need
 //! to know which coefficients are already nonzero, so that is tracked per block.
 //!
-//! To rebuild a photo stored in pieces, the first piece is cut at a cluster boundary
-//! shortly before the error and the next piece is looked for at the cluster boundaries
-//! after it: a start is followed further when the picture decodes on from it for at
-//! least a cluster, and the search goes on from that piece's own error (with
-//! backtracking). A rebuild is kept only if the whole picture decodes and ends exactly
-//! at its end marker. With two pieces this is the bifragment gap carving of Garfinkel
-//! (2007); more pieces follow the same idea, like the sequential hypothesis testing of
-//! Pal, Sencar and Memon (2008).
+//! To rebuild a photo stored in pieces, each piece is decoded until it stops making
+//! sense, cut at a cluster boundary, and the clusters around it are tried as the next
+//! piece. A join is judged by the picture: the average brightness and colour of each
+//! 8x8 block (its DC value) comes for free with the decoding, and in a real picture it
+//! is close to that of the block above. After a wrong join it is off by a random
+//! amount. The best joins are followed, with backtracking, and a rebuild is kept only
+//! if the whole picture decodes and ends exactly at its end marker. This combines the
+//! bifragment gap carving of Garfinkel (2007) with the sequential, content-matched
+//! reassembly of Pal, Sencar and Memon (2008).
 
 use crate::reader::Reader;
 use std::rc::Rc;
@@ -106,6 +107,9 @@ struct Comp {
     /// Where this component's blocks start in the coefficient map, and blocks per row.
     base: usize,
     stride: u32,
+    /// Quantiser step of the DC value, and the largest DC value it allows.
+    qdc: i32,
+    dcmax: i32,
 }
 
 struct Frame {
@@ -122,6 +126,7 @@ struct Scan {
     ss: u32,
     se: u32,
     ah: u32,
+    al: u32,
     /// MCUs (or blocks, for one component) in the scan.
     units: u32,
 }
@@ -143,12 +148,50 @@ struct St {
     restarted: bool,
     ri: u32,
     eobrun: u32,
-    /// DC of the first component's last block (for locating hidden joins).
-    pred: i32,
+    /// Last DC value of each component.
+    pred: [i32; 4],
     scan: Rc<Scan>,
     tables: Rc<Tables>,
+    /// Lengths of `Work::log` and `Work::trail` at this point.
+    log: usize,
+    trail: usize,
+}
+
+/// What the decoder remembers about the picture so far.
+struct Work {
     /// Progressive: which of the 64 coefficients of each block are nonzero so far.
-    nz: Option<Rc<Vec<u64>>>,
+    nz: Vec<u64>,
+    /// DC value of each block (only when tracking).
+    dc: Vec<i16>,
+    /// Old values of changed `nz` words, to go back to an earlier `St`.
+    log: Vec<(u32, u64)>,
+    /// Per unit with a row above it: stream position after it, and how far its DC values
+    /// are from the blocks above, in brightness levels.
+    trail: Vec<(usize, u16)>,
+    track: bool,
+}
+
+impl Work {
+    fn new(f: &Frame, track: bool) -> Work {
+        Work {
+            nz: vec![0; if f.progressive { f.blocks } else { 0 }],
+            dc: vec![0; if track { f.blocks } else { 0 }],
+            log: Vec::new(),
+            trail: Vec::new(),
+            track,
+        }
+    }
+
+    /// Go back to the picture as it was at `st`. DC values need no undoing: those after
+    /// `st` are written again before they are read.
+    fn restore(&mut self, st: &St) {
+        while self.log.len() > st.log {
+            if let Some((i, old)) = self.log.pop() {
+                self.nz[i as usize] = old;
+            }
+        }
+        self.trail.truncate(st.trail);
+    }
 }
 
 /// What the picture data looks like, from the headers.
@@ -163,15 +206,19 @@ fn be16(b: &[u8], o: usize) -> Option<u32> {
     Some(u16::from_be_bytes([*b.get(o)?, *b.get(o + 1)?]) as u32)
 }
 
-fn read_frame(seg: &[u8], progressive: bool) -> Option<Frame> {
+fn read_frame(seg: &[u8], progressive: bool, quant: &[i32; 4]) -> Option<Frame> {
     let (y, x, n) = (be16(seg, 1)?, be16(seg, 3)?, *seg.get(5)? as usize);
     if seg[0] != 8 || x == 0 || y == 0 || n == 0 || seg.len() < 6 + 3 * n {
         return None;
     }
-    let raw: Vec<(u8, u32, u32)> = (0..n)
+    if n > 4 {
+        return None;
+    }
+    let raw: Vec<(u8, u32, u32, i32)> = (0..n)
         .map(|i| {
             let c = &seg[6 + 3 * i..];
-            (c[0], (c[1] >> 4) as u32, (c[1] & 15) as u32)
+            let q = quant[(c[2] & 3) as usize];
+            (c[0], (c[1] >> 4) as u32, (c[1] & 15) as u32, q)
         })
         .collect();
     if raw
@@ -186,7 +233,7 @@ fn read_frame(seg: &[u8], progressive: bool) -> Option<Frame> {
     let mut base = 0usize;
     let comps = raw
         .into_iter()
-        .map(|(id, h, v)| {
+        .map(|(id, h, v, qdc)| {
             let c = Comp {
                 id,
                 h,
@@ -195,13 +242,16 @@ fn read_frame(seg: &[u8], progressive: bool) -> Option<Frame> {
                 bh: (y * v).div_ceil(8 * vmax),
                 base,
                 stride: mcux * h,
+                qdc,
+                // 8-bit samples keep the DC value within 1024 (plus rounding)
+                dcmax: 1100 / qdc + 2,
             };
             base += (mcux * h * mcuy * v) as usize;
             c
         })
         .collect();
-    // the coefficient map of a huge progressive picture would not fit sensibly
-    if progressive && base > 8 << 20 {
+    // the maps of a huge picture would not fit sensibly
+    if base > (if progressive { 8 << 20 } else { 64 << 20 }) {
         return None;
     }
     Some(Frame {
@@ -277,6 +327,7 @@ fn read_scan(seg: &[u8], f: &Frame, t: &Tables) -> Option<Scan> {
         ss,
         se,
         ah,
+        al,
         units,
     })
 }
@@ -290,6 +341,8 @@ pub(crate) fn parse(r: &mut Reader, s: u64, lim: u64) -> Option<Jpeg> {
     };
     let mut frame: Option<Frame> = None;
     let mut ri = 0u32;
+    // DC quantiser steps; 1 (no limit worth checking) until a table says otherwise
+    let mut quant = [1i32; 4];
     let mut p = s + 2;
     loop {
         if p + 4 > lim || r.u8(p)? != 0xFF {
@@ -306,14 +359,26 @@ pub(crate) fn parse(r: &mut Reader, s: u64, lim: u64) -> Option<Jpeg> {
         }
         let seg = r.get(p + 4, len - 2)?.to_vec();
         match m {
-            0xC0..=0xC2 => frame = Some(read_frame(&seg, m == 0xC2)?),
+            0xC0..=0xC2 => frame = Some(read_frame(&seg, m == 0xC2, &quant)?),
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
             0xC4 => read_tables(&seg, &mut tables)?,
+            0xDB => {
+                let mut q = 0;
+                while q < seg.len() {
+                    let (wide, id) = (seg[q] >> 4 != 0, (seg[q] & 3) as usize);
+                    let v = if wide {
+                        be16(&seg, q + 1)?
+                    } else {
+                        *seg.get(q + 1)? as u32
+                    };
+                    quant[id] = (v as i32).max(1);
+                    q += if wide { 129 } else { 65 };
+                }
+            }
             0xDD => ri = be16(&seg, 0)?,
             0xDA => {
                 let frame = frame?;
                 let scan = read_scan(&seg, &frame, &tables)?;
-                let nz = frame.progressive.then(|| Rc::new(vec![0u64; frame.blocks]));
                 return Some(Jpeg {
                     init: St {
                         pos: 0,
@@ -326,10 +391,11 @@ pub(crate) fn parse(r: &mut Reader, s: u64, lim: u64) -> Option<Jpeg> {
                         restarted: false,
                         ri,
                         eobrun: 0,
-                        pred: 0,
+                        pred: [0; 4],
                         scan: Rc::new(scan),
                         tables: Rc::new(tables),
-                        nz,
+                        log: 0,
+                        trail: 0,
                     },
                     frame,
                     data: p + 2 + len as u64,
@@ -482,14 +548,6 @@ impl St {
         self.pad = 0;
         self.marker = None;
     }
-
-    fn table(&self, dc: bool, i: usize) -> Option<Rc<Huff>> {
-        if dc {
-            self.tables.dc[i].clone()
-        } else {
-            self.tables.ac[i].clone()
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -501,6 +559,8 @@ pub(crate) enum End {
     Bad(usize),
     /// The data ran out first.
     More,
+    /// The caller asked to stop.
+    Stop,
 }
 
 fn extend(v: u32, t: u32) -> i32 {
@@ -513,38 +573,46 @@ fn extend(v: u32, t: u32) -> i32 {
     }
 }
 
-/// One block of a sequential (baseline) scan.
-fn seq_block(st: &mut St, s: &Stream, dc: &Huff, ac: &Huff, track: bool) -> Option<()> {
-    if track {
-        if st.n < 32 {
-            st.refill(s);
-        }
-        let t = st.decode(dc)? as u32;
-        if t > 11 {
-            return None;
-        }
-        st.pred += extend(st.take(s, t), t);
-    } else if st.symbol(s, dc)? > 11 {
+/// One DC value (sequential, or the first pass of a progressive picture).
+fn dc_value(st: &mut St, s: &Stream, h: &Huff, c: &Comp, ci: usize, al: u32) -> Option<()> {
+    if st.n < 32 {
+        st.refill(s);
+    }
+    let t = st.decode(h)? as u32;
+    if t > 11 {
         return None;
     }
-    let mut k = 1u32;
+    st.pred[ci] += extend(st.take(s, t), t);
+    ((st.pred[ci] << al).abs() <= c.dcmax + (1 << al)).then_some(())
+}
+
+/// The AC values of one block of a sequential (baseline) scan. Encoders end a block
+/// right after its last nonzero value, so a run of 16 zeros is never the last thing in
+/// it; data that has one is not picture data.
+fn seq_ac(st: &mut St, s: &Stream, ac: &Huff) -> Option<()> {
+    let (mut k, mut zeros) = (1u32, false);
     while k < 64 {
         let rs = st.symbol(s, ac)?;
         let (r, size) = ((rs >> 4) as u32, (rs & 15) as u32);
         if size == 0 {
-            if r != 15 {
-                break; // end of block
+            match r {
+                0 if !zeros => return Some(()), // end of block
+                15 => {
+                    zeros = true;
+                    k += 16;
+                    continue;
+                }
+                _ => return None,
             }
-            k += 16;
-            continue;
         }
         k += r;
         if k > 63 || size > 10 {
             return None;
         }
+        zeros = false;
         k += 1;
     }
-    (k <= 64).then_some(())
+    (!zeros).then_some(())
 }
 
 /// First pass over a band of AC coefficients (progressive).
@@ -622,55 +690,82 @@ fn ac_refine(st: &mut St, s: &Stream, ac: &Huff, sc: &Scan, mut word: u64) -> Op
     Some(word)
 }
 
-fn block(j: &Jpeg, st: &mut St, s: &Stream, part: (usize, usize, usize), idx: usize) -> Option<()> {
-    let (ci, td, ta) = part;
-    let sc = st.scan.clone();
-    if !j.frame.progressive {
-        let (dc, ac) = (st.table(true, td)?, st.table(false, ta)?);
-        return seq_block(st, s, &dc, &ac, ci == 0);
-    }
+#[allow(clippy::too_many_arguments)]
+fn block(
+    st: &mut St,
+    s: &Stream,
+    w: &mut Work,
+    at: (&Comp, usize),
+    sc: &Scan,
+    (dc, ac): (Option<&Huff>, Option<&Huff>),
+    idx: usize,
+    progressive: bool,
+) -> Option<()> {
     if sc.ss == 0 {
-        if sc.ah == 0 {
-            let dc = st.table(true, td)?;
-            if st.symbol(s, &dc)? > 11 {
-                return None;
-            }
-        } else {
+        if sc.ah > 0 {
             st.take(s, 1);
+            return Some(());
         }
-        return Some(());
+        dc_value(st, s, dc?, at.0, at.1, sc.al)?;
+        if w.track {
+            w.dc[idx] = (st.pred[at.1] << sc.al) as i16;
+        }
+        return if progressive {
+            Some(())
+        } else {
+            seq_ac(st, s, ac?)
+        };
     }
-    let ac = st.table(false, ta)?;
-    let old = st.nz.as_ref()?.get(idx).copied()?;
+    let old = *w.nz.get(idx)?;
     let word = if sc.ah == 0 {
-        old | ac_first(st, s, &ac, &sc)?
+        old | ac_first(st, s, ac?, sc)?
     } else {
-        ac_refine(st, s, &ac, &sc, old)?
+        ac_refine(st, s, ac?, sc, old)?
     };
     if word != old {
-        Rc::make_mut(st.nz.as_mut()?)[idx] = word;
+        if w.track {
+            w.log.push((idx as u32, old));
+            st.log = w.log.len();
+        }
+        w.nz[idx] = word;
     }
-    Some(())
+    // a run of empty blocks can't go past the scan or the next restart marker
+    let left = match st.ri {
+        0 => sc.units - st.unit,
+        ri => (sc.units - st.unit).min(ri - st.unit % ri),
+    };
+    (st.eobrun < left).then_some(())
 }
 
-fn unit(j: &Jpeg, st: &mut St, s: &Stream) -> Option<()> {
-    let sc = st.scan.clone();
+fn unit(j: &Jpeg, sc: &Scan, t: &Tables, st: &mut St, s: &Stream, w: &mut Work) -> Option<()> {
     let f = &j.frame;
     let u = st.unit;
-    if let [part] = sc.comps[..] {
-        let c = &f.comps[part.0];
-        let idx = c.base + ((u / c.bw) * c.stride + u % c.bw) as usize;
-        return block(j, st, s, part, idx);
-    }
-    let (mx, my) = (u % f.mcux, u / f.mcux);
-    for &part in &sc.comps {
-        let c = &f.comps[part.0];
-        for by in 0..c.v {
-            for bx in 0..c.h {
-                let idx = c.base + ((my * c.v + by) * c.stride + mx * c.h + bx) as usize;
-                block(j, st, s, part, idx)?;
+    let single = sc.comps.len() == 1;
+    let (mut off, mut count) = (0u32, 0u32);
+    for &(ci, td, ta) in &sc.comps {
+        let c = &f.comps[ci];
+        let huff = (t.dc[td].as_deref(), t.ac[ta].as_deref());
+        let (h, v) = if single { (1, 1) } else { (c.h, c.v) };
+        let (ux, uy) = if single {
+            (u % c.bw, u / c.bw)
+        } else {
+            (u % f.mcux, u / f.mcux)
+        };
+        for by in 0..v {
+            for bx in 0..h {
+                let idx = c.base + ((uy * v + by) * c.stride + ux * h + bx) as usize;
+                block(st, s, w, (c, ci), sc, huff, idx, f.progressive)?;
+                if w.track && by == 0 && uy > 0 {
+                    let d = w.dc[idx] as i32 - w.dc[idx - c.stride as usize] as i32;
+                    off += d.unsigned_abs() * c.qdc as u32;
+                    count += 1;
+                }
             }
         }
+    }
+    if count > 0 && sc.ss == 0 && sc.ah == 0 {
+        w.trail.push((st.pos, (off / (8 * count)).min(9999) as u16));
+        st.trail = w.trail.len();
     }
     Some(())
 }
@@ -713,7 +808,7 @@ fn between_scans(j: &Jpeg, s: &Stream, st: &mut St) -> Next {
                     st.rst = 0;
                     st.restarted = false;
                     st.eobrun = 0;
-                    st.pred = 0;
+                    st.pred = [0; 4];
                     st.reset_bits(at + 2 + len);
                     return Next::Scan;
                 }
@@ -740,52 +835,87 @@ fn between_scans(j: &Jpeg, s: &Stream, st: &mut St) -> Next {
 }
 
 /// Decode from `st` to the end of the picture. `on_unit` sees the state at every unit
-/// boundary (for resuming later).
-fn run(j: &Jpeg, s: &Stream, st: &mut St, mut on_unit: impl FnMut(&St)) -> End {
+/// boundary (for resuming later); decoding stops when it returns true.
+fn run(
+    j: &Jpeg,
+    s: &Stream,
+    st: &mut St,
+    w: &mut Work,
+    mut on_unit: impl FnMut(&St) -> bool,
+) -> End {
     let fail = |st: &St| match st.marker {
         Some(0) => End::More,
         _ => End::Bad(st.pos),
     };
     loop {
-        if st.unit == st.scan.units {
-            if !st.byte_aligned() || !st.reach_marker(s) {
-                return End::Bad(st.pos);
+        let (scan, tables) = (st.scan.clone(), st.tables.clone());
+        while st.unit < scan.units {
+            if st.ri > 0 && st.unit > 0 && st.unit.is_multiple_of(st.ri) && !st.restarted {
+                if !st.byte_aligned() || !st.reach_marker(s) {
+                    return End::Bad(st.pos);
+                }
+                if st.marker != Some(0xD0 + st.rst) {
+                    return fail(st);
+                }
+                st.reset_bits(st.pos + 2);
+                st.rst = (st.rst + 1) & 7;
+                st.restarted = true;
+                st.eobrun = 0;
+                st.pred = [0; 4];
             }
-            match between_scans(j, s, st) {
-                Next::Scan => continue,
-                Next::End(e) => return e,
+            if on_unit(st) {
+                return End::Stop;
             }
-        }
-        if st.ri > 0 && st.unit > 0 && st.unit.is_multiple_of(st.ri) && !st.restarted {
-            if !st.byte_aligned() || !st.reach_marker(s) {
-                return End::Bad(st.pos);
-            }
-            if st.marker != Some(0xD0 + st.rst) {
+            if unit(j, &scan, &tables, st, s, w).is_none() || st.n < st.pad {
                 return fail(st);
             }
-            st.reset_bits(st.pos + 2);
-            st.rst = (st.rst + 1) & 7;
-            st.restarted = true;
-            st.eobrun = 0;
-            st.pred = 0;
+            st.unit += 1;
+            st.restarted = false;
         }
-        on_unit(st);
-        if unit(j, st, s).is_none() || st.n < st.pad {
-            return fail(st);
+        if !st.byte_aligned() || !st.reach_marker(s) {
+            return End::Bad(st.pos);
         }
-        st.unit += 1;
-        st.restarted = false;
+        match between_scans(j, s, st) {
+            Next::Scan => {}
+            Next::End(e) => return e,
+        }
     }
 }
 
 /// Decode the picture data in `data` (starting at the entropy-coded data).
 pub(crate) fn check(j: &Jpeg, data: &[u8]) -> End {
-    run(j, &Stream { a: data, b: &[] }, &mut j.init.clone(), |_| {})
+    let mut w = Work::new(&j.frame, false);
+    let s = Stream { a: data, b: &[] };
+    run(j, &s, &mut j.init.clone(), &mut w, |_| false)
+}
+
+/// A sector that can't be picture data: one byte repeated, or plain text.
+pub(crate) fn foreign_sector(s: &[u8]) -> bool {
+    if s.iter().all(|&b| b == s[0]) {
+        return true;
+    }
+    let text = |b: &&u8| matches!(**b, b' '..=b'~' | b'\t' | b'\r' | b'\n');
+    s.iter().all(|&b| b < 0x80) && s.iter().filter(text).count() * 20 >= s.len() * 19
+}
+
+/// The first marker in `d` that this picture's data can't contain. Stops at an end
+/// marker: what follows it is not part of the picture.
+fn stray_marker(j: &Jpeg, d: &[u8]) -> Option<usize> {
+    for i in memchr::memchr_iter(0xFF, d) {
+        match d.get(i + 1) {
+            Some(0x00 | 0xFF) | None => {}
+            Some(0xD9) => return None,
+            Some(0xD0..=0xD7) if j.init.ri > 0 || j.frame.progressive => {}
+            Some(0xC4 | 0xDA | 0xDD | 0xDB | 0xFE) if j.frame.progressive => {}
+            Some(_) => return Some(i),
+        }
+    }
+    None
 }
 
 /// Quick test, without decoding, that the picture data in `data` (from the start of
 /// the entropy-coded data to just past the end marker) is one piece: no marker that
-/// can't occur there, restart markers in order, and no empty (all-zero) sector. Data
+/// can't occur there, restart markers in order, and no empty or text sector. Data
 /// from another file almost always fails it within a few hundred bytes; the one case
 /// it misses is the middle of another JPEG's picture data. Progressive JPEGs have
 /// markers between their scans, so they always fail it and get decoded.
@@ -808,81 +938,73 @@ pub(crate) fn looks_whole(j: &Jpeg, data: &[u8]) -> bool {
         }
     }
     let first = (j.data.next_multiple_of(512) - j.data) as usize;
-    body.get(first..).is_none_or(|b| {
-        b.as_chunks::<512>()
-            .0
-            .iter()
-            .all(|s| s.iter().any(|&x| x != 0))
-    })
-}
-
-/// Where in `data` a join to another JPEG's picture data probably is, when `data`
-/// decodes without errors but has the wrong number of blocks. Such data decodes with
-/// the same tables, but its brightness (DC) values no longer match the row above: the
-/// join is where that mismatch jumps up and stays.
-pub(crate) fn hidden_join(j: &Jpeg, data: &[u8]) -> Option<usize> {
-    if j.frame.progressive || j.init.scan.comps.first()?.0 != 0 {
-        return None;
-    }
-    let w = if j.init.scan.comps.len() == 1 {
-        j.frame.comps[0].bw
-    } else {
-        j.frame.mcux
-    } as usize;
-    let mut at: Vec<(usize, i32)> = Vec::new();
-    let mut st = j.init.clone();
-    run(j, &Stream { a: data, b: &[] }, &mut st, |u| {
-        if u.unit as usize == at.len() {
-            at.push((u.pos, u.pred));
-        }
-    });
-    if at.len() < 4 * w || w == 0 {
-        return None;
-    }
-    let jump: Vec<i64> = (w..at.len())
-        .map(|i| (at[i].1 - at[i - w].1).unsigned_abs() as i64)
-        .collect();
-    // compare the mean jump over a row before and after each point
-    let mut pre: Vec<i64> = vec![0; jump.len() + 1];
-    for (i, v) in jump.iter().enumerate() {
-        pre[i + 1] = pre[i] + v;
-    }
-    let mut best = (0i64, 0usize);
-    for i in w..jump.len().saturating_sub(w) {
-        let before = pre[i] - pre[i - w];
-        let after = pre[i + w] - pre[i];
-        if after - 3 * before > best.0 {
-            best = (after - 3 * before, i);
-        }
-    }
-    (best.0 > 0).then(|| at[best.1 + w].0)
+    body.get(first..)
+        .is_none_or(|b| !b.as_chunks::<512>().0.iter().any(|s| foreign_sector(s)))
 }
 
 /// Cluster boundaries around an absolute offset.
 pub(crate) trait Grid {
     /// The first boundary at or after `at`.
     fn next_boundary(&self, at: u64) -> u64;
-    /// The last boundary at or before `at`.
-    fn prev_boundary(&self, at: u64) -> u64;
 }
 
-/// The search for the pieces of one photo.
+/// The part of the disk a photo's pieces are looked for in.
+pub(crate) struct Window<'a> {
+    pub data: &'a [u8],
+    /// Absolute offset of `data`.
+    pub base: u64,
+    pub grid: &'a dyn Grid,
+    /// Whether a cluster may belong to this photo (it is not part of a file already
+    /// found whole).
+    pub free: &'a dyn Fn(u64) -> bool,
+}
+
+/// The search for the pieces of one photo. Positions are indexes into `win.data`.
 struct Search<'a> {
     j: &'a Jpeg,
-    data: &'a [u8],
-    grid: &'a dyn Grid,
+    win: &'a Window<'a>,
+    /// Cluster starts that could continue the photo.
+    starts: Vec<usize>,
+    /// The picture data put together so far, without the piece being decoded.
+    asm: Vec<u8>,
+    w: Work,
+    /// States to resume from, in stream order. The first is the start of the picture.
+    marks: Vec<St>,
+    pieces: Vec<(usize, usize)>,
+    /// Joins followed so far that were not clearly right.
+    weak: usize,
     spent: usize,
     budget: usize,
 }
 
-const MAX_PIECES: usize = 8;
-/// Cluster boundaries tried as the start of the next piece.
-const MAX_STARTS: usize = 4096;
-/// Bytes of decoding a dead end may cost: this many times what decoded before the
-/// first error, within limits.
-const BUDGET: (usize, usize, usize) = (24, 4 << 20, 160 << 20);
+const MAX_PIECES: usize = 16;
+/// Bytes of decoding a search may cost: this many times the picture data decoded before
+/// the first error, within limits.
+const BUDGET: (usize, usize, usize) = (64, 32 << 20, 256 << 20);
 /// Resume points are kept this far apart in the stream.
-const MARK_EVERY: usize = 256 << 10;
+const MARK_EVERY: usize = 64 << 10;
+/// Joins scoring below `SURE` are followed at once, above `LIMIT` never. 1 = the blocks
+/// after the join match the row above as well as those before it.
+const SURE: f32 = 1.8;
+const LIMIT: f32 = 6.0;
+/// More weak joins than this in one photo and it is made up, not found.
+const MAX_WEAK: usize = 1;
+
+/// A possible join: the current piece ends at `cut`, the next one starts at `start`.
+struct Join {
+    score: f32,
+    cut: usize,
+    start: usize,
+}
+
+fn median(v: impl Iterator<Item = u16>) -> Option<f32> {
+    let mut v: Vec<u16> = v.collect();
+    if v.len() < 6 {
+        return None;
+    }
+    let m = v.len() / 2;
+    Some(*v.select_nth_unstable(m).1 as f32)
+}
 
 fn add_mark(marks: &mut Vec<St>, u: &St) {
     if u.marker.is_none() && marks.last().is_none_or(|m| u.pos >= m.pos + MARK_EVERY) {
@@ -891,160 +1013,299 @@ fn add_mark(marks: &mut Vec<St>, u: &St) {
 }
 
 impl Search<'_> {
-    fn abs(&self, i: usize) -> u64 {
-        self.j.data + i as u64
-    }
-    fn idx(&self, a: u64) -> usize {
-        (a - self.j.data) as usize
+    fn cluster(&self, i: usize) -> usize {
+        let a = self.win.base + i as u64;
+        (self.win.grid.next_boundary(a + 1) - a) as usize
     }
 
-    /// Decoder state at the last unit boundary inside `joined`.
-    fn resume(&mut self, joined: &[u8], marks: &[St]) -> St {
-        let fits = |m: &St| m.marker.is_none() && m.pos + 2 <= joined.len();
-        let mut st = marks
-            .iter()
-            .rev()
-            .find(|m| fits(m))
-            .cloned()
-            .unwrap_or_else(|| self.j.init.clone());
+    /// Forget resume points past stream position `len`.
+    fn trim_marks(&mut self, len: usize) {
+        while self.marks.len() > 1 && self.marks.last().is_some_and(|m| m.pos + 2 > len) {
+            self.marks.pop();
+        }
+    }
+
+    /// The decoder at the last unit that ends inside `asm`.
+    fn seek(&mut self) -> St {
+        let len = self.asm.len();
+        self.trim_marks(len);
+        let mut st = self.marks[self.marks.len() - 1].clone();
+        self.w.restore(&st);
         let mut best = st.clone();
         let from = st.pos;
-        run(self.j, &Stream { a: joined, b: &[] }, &mut st, |u| {
-            if fits(u) {
+        let s = Stream {
+            a: &self.asm,
+            b: &[],
+        };
+        let marks = &mut self.marks;
+        run(self.j, &s, &mut st, &mut self.w, |u| {
+            if u.marker.is_none() && u.pos + 2 <= len {
                 best = u.clone();
+                add_mark(marks, u);
             }
+            false
         });
         self.spent += st.pos.saturating_sub(from);
+        self.w.restore(&best);
         best
     }
 
-    /// Pieces from `cur` on, given the assembled bytes before it (`prefix`), the
-    /// earlier pieces, and where decoding the current piece failed (`bad`).
-    fn search(
-        &mut self,
-        prefix: &[u8],
-        pieces: &[(usize, usize)],
-        cur: usize,
-        bad: usize,
-        marks: &[St],
-    ) -> Option<Vec<(usize, usize)>> {
-        if pieces.len() + 1 >= MAX_PIECES {
-            return None;
+    /// How well the picture continues after stream position `pos`: the typical distance
+    /// to the row above in the units after it, against the two rows before it. None when
+    /// this scan has no DC values or there is too little to compare.
+    fn score(&self, from: usize, pos: usize, end: usize, row: usize) -> Option<f32> {
+        let t = &self.w.trail;
+        let after = t
+            .get(from..)?
+            .iter()
+            .filter(|u| u.0 > pos + 8)
+            .take_while(|u| u.0 <= end)
+            .take(row);
+        let before = &t[from.saturating_sub(2 * row)..from];
+        let a = median(after.map(|u| u.1))?;
+        let b = median(before.iter().map(|u| u.1))?;
+        Some((a + 2.0) / (b + 2.0))
+    }
+
+    fn row(&self, sc: &Scan) -> usize {
+        match sc.comps[..] {
+            [(ci, ..)] => self.j.frame.comps[ci].bw as usize,
+            _ => self.j.frame.mcux as usize,
         }
-        let mut cuts = Vec::new();
-        let mut b = self.grid.prev_boundary(self.abs(bad.min(self.data.len())));
-        while b > self.abs(cur) && cuts.len() < 8 {
-            cuts.push(self.idx(b));
-            b = self.grid.prev_boundary(b - 1);
+    }
+
+    /// Whether an earlier piece of the photo holds this place.
+    fn used(&self, i: usize) -> bool {
+        self.pieces.iter().any(|p| (p.0..p.1).contains(&i))
+    }
+
+    /// Where the piece from `at` may end, likeliest first, after decoding it failed
+    /// at `bad`.
+    fn cuts(&self, at: usize, bad: usize, row: Option<usize>) -> Vec<usize> {
+        let mut bounds = Vec::new();
+        let mut b = at + self.cluster(at);
+        let mut foreign = None;
+        while b <= bad && b < self.win.data.len() {
+            bounds.push(b);
+            if self.used(b) {
+                foreign = Some(b);
+                break;
+            }
+            let e = (b + self.cluster(b)).min(self.win.data.len());
+            let c = &self.win.data[b..e];
+            if stray_marker(self.j, c).is_some()
+                || c.chunks(512).any(|s| s.len() == 512 && foreign_sector(s))
+            {
+                foreign = Some(b);
+                break;
+            }
+            b = e;
         }
-        for cut in cuts {
-            let mut joined = prefix.to_vec();
-            joined.extend_from_slice(&self.data[cur..cut]);
-            let st0 = self.resume(&joined, marks);
-            let mut done = pieces.to_vec();
-            done.push((cur, cut));
-            // every start is tried first for a piece that ends the photo; starts that
-            // decode on for a while but fail later are followed afterwards
-            let mut later: Vec<(usize, usize, Vec<St>)> = Vec::new();
-            let mut tried = 0;
-            let mut next = self.grid.next_boundary(self.abs(cut) + 1);
-            while self.idx(next) < self.data.len() && tried < MAX_STARTS {
-                let i2 = self.idx(next);
-                let cluster = (self.grid.next_boundary(next + 1) - next) as usize;
-                next += cluster as u64;
-                let head = &self.data[i2..(i2 + 512).min(self.data.len())];
-                if head.iter().all(|&x| x == 0) || head.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                    continue; // empty space or another file's start
+        let mut spikes: Vec<(f32, usize)> = Vec::new();
+        if let Some(row) = row {
+            for &b in &bounds {
+                let p = self.asm.len() + b - at;
+                let from = self.w.trail.partition_point(|u| u.0 <= p);
+                let end = p + self.cluster(b);
+                if let Some(x) = self.score(from, p, end, row).filter(|&x| x > 2.0) {
+                    spikes.push((x, b));
                 }
-                tried += 1;
-                let s = Stream {
-                    a: &joined,
-                    b: &self.data[i2..],
+            }
+            spikes.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+        let mut order: Vec<usize> = Vec::new();
+        order.extend(spikes.iter().take(1).filter(|s| s.0 > 4.0).map(|s| s.1));
+        order.extend(foreign);
+        order.extend(bounds.iter().rev().take(2));
+        order.extend(spikes.iter().take(4).map(|s| s.1));
+        order.extend(bounds.iter().rev().take(10));
+        let mut out: Vec<usize> = Vec::new();
+        for c in order {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The best next pieces for the photo as assembled in `asm`, which ends at `cut`.
+    fn joins(&mut self, at: usize, cut: usize) -> Vec<Join> {
+        let st0 = self.seek();
+        let len = self.asm.len();
+        let dc = st0.scan.ss == 0 && st0.scan.ah == 0;
+        let row = self.row(&st0.scan);
+        let mut found = Vec::new();
+        for k in 0..self.starts.len() {
+            let start = self.starts[k];
+            if (at..=cut).contains(&start) || self.used(start) {
+                continue;
+            }
+            let cluster = self.cluster(start);
+            let want = if dc { cluster.min(8192) } else { 64 << 10 };
+            let s = Stream {
+                a: &self.asm,
+                b: &self.win.data[start..],
+            };
+            let mut st = st0.clone();
+            let r = run(self.j, &s, &mut st, &mut self.w, |u| u.pos >= len + want);
+            self.spent += st.pos.saturating_sub(st0.pos);
+            let reach = st.pos.saturating_sub(len);
+            let whole = matches!(r, End::Ok(_));
+            let mut score = None;
+            if whole || reach >= cluster.min(want) {
+                score = match self.score(st0.trail, len, len + want, row) {
+                    Some(x) => Some(x),
+                    None if whole => Some(1.0),
+                    // nothing to compare: rank by how far it decodes
+                    None => Some(5.0 - 4.0 * (reach.min(want) as f32 / want as f32)),
                 };
-                let mut st = st0.clone();
-                let mut new_marks = Vec::new();
-                let r = run(self.j, &s, &mut st, |u| {
-                    if u.pos > joined.len() {
-                        add_mark(&mut new_marks, u)
-                    }
-                });
-                self.spent += st.pos.saturating_sub(st0.pos);
-                match r {
-                    End::Ok(n) => {
-                        done.push((i2, i2 + n - joined.len()));
-                        return Some(done);
-                    }
-                    End::Bad(x) if x >= joined.len() + cluster && later.len() < 8 => {
-                        later.push((i2, i2 + (x - joined.len()), new_marks));
-                    }
-                    _ => {}
-                }
-                if self.spent > self.budget {
-                    return None;
-                }
             }
-            for (i2, bad2, new_marks) in later {
-                let mut m2: Vec<St> = marks
-                    .iter()
-                    .filter(|m| m.pos + 2 <= joined.len())
-                    .cloned()
-                    .collect();
-                m2.extend(new_marks);
-                if let Some(p) = self.search(&joined, &done, i2, bad2, &m2) {
-                    return Some(p);
-                }
-                if self.spent > self.budget {
-                    return None;
-                }
+            self.w.restore(&st0);
+            if let Some(score) = score.filter(|&x| x < LIMIT) {
+                found.push(Join { score, cut, start });
+            }
+            if self.spent > self.budget {
+                break;
             }
         }
-        None
+        found.sort_by(|a, b| a.score.total_cmp(&b.score));
+        found.truncate(4);
+        found
+    }
+
+    /// Follow a join from the piece that starts at `at`. On failure `asm` and `pieces`
+    /// are as they were.
+    fn follow(&mut self, at: usize, j: &Join) -> bool {
+        let len = self.asm.len();
+        self.asm.extend_from_slice(&self.win.data[at..j.cut]);
+        self.pieces.push((at, j.cut));
+        let weak = (j.score >= SURE) as usize;
+        self.weak += weak;
+        let ok = self.weak <= MAX_WEAK && self.solve(j.start);
+        if !ok {
+            self.weak -= weak;
+            // resume points past the cut belong to the piece that didn't fit
+            self.trim_marks(self.asm.len());
+            self.pieces.pop();
+            self.asm.truncate(len);
+        }
+        ok
+    }
+
+    /// Find the rest of the photo, the next piece of which starts at `at`.
+    fn solve(&mut self, at: usize) -> bool {
+        if self.pieces.len() >= MAX_PIECES || self.spent > self.budget {
+            return false;
+        }
+        let mut st = self.seek();
+        let from = st.pos;
+        let len = self.asm.len();
+        let s = Stream {
+            a: &self.asm,
+            b: &self.win.data[at..],
+        };
+        let marks = &mut self.marks;
+        let r = run(self.j, &s, &mut st, &mut self.w, |u| {
+            add_mark(marks, u);
+            false
+        });
+        self.spent += st.pos.saturating_sub(from);
+        let bad = match r {
+            End::Ok(n)
+                if n > len
+                    && !self
+                        .pieces
+                        .iter()
+                        .any(|p| (at..at + n - len).contains(&p.0)) =>
+            {
+                self.pieces.push((at, at + n - len));
+                return true;
+            }
+            End::Bad(x) => at + x.saturating_sub(len),
+            _ => self.win.data.len(),
+        };
+        let dc = st.scan.ss == 0 && st.scan.ah == 0;
+        let row = dc.then(|| self.row(&st.scan));
+        let mut unsure: Vec<Join> = Vec::new();
+        for cut in self.cuts(at, bad, row) {
+            self.asm.extend_from_slice(&self.win.data[at..cut]);
+            let joins = self.joins(at, cut);
+            self.asm.truncate(len);
+            for j in joins {
+                if j.score < SURE {
+                    if self.follow(at, &j) {
+                        return true;
+                    }
+                } else {
+                    unsure.push(j);
+                }
+            }
+            if self.spent > self.budget {
+                return false;
+            }
+        }
+        unsure.sort_by(|a, b| a.score.total_cmp(&b.score));
+        unsure.iter().take(6).any(|j| self.follow(at, j))
     }
 }
 
-/// Look for the pieces of the JPEG at `start`. `data` holds the disk from `j.data` on;
-/// decoding it straight through failed at `bad`. Returns the pieces as absolute
-/// (offset, length), the first one starting at `start`.
-pub(crate) fn rebuild(
-    j: &Jpeg,
-    start: u64,
-    data: &[u8],
-    bad: usize,
-    grid: &dyn Grid,
-) -> Option<Vec<(u64, u64)>> {
-    let bad = bad.min(data.len());
-    let mut marks = Vec::new();
-    let mut st = j.init.clone();
-    run(
-        j,
-        &Stream {
-            a: &data[..bad],
-            b: &[],
-        },
-        &mut st,
-        |u| add_mark(&mut marks, u),
-    );
+/// Put the JPEG at `start` back together from its pieces in `win`. Returns them as
+/// absolute (offset, length), the first one starting at `start`.
+pub(crate) fn rebuild(j: &Jpeg, start: u64, win: &Window) -> Option<Vec<(u64, u64)>> {
+    let first = j.data.checked_sub(win.base)? as usize;
+    let bad = match check(j, win.data.get(first..)?) {
+        End::Bad(x) => x,
+        _ => win.data.len() - first,
+    };
+    let mut starts = Vec::new();
+    let mut a = win.grid.next_boundary(win.base);
+    while a < win.base + win.data.len() as u64 {
+        let next = win.grid.next_boundary(a + 1);
+        let i = (a - win.base) as usize;
+        let c = &win.data[i..win.data.len().min((next - win.base) as usize)];
+        let head = &c[..c.len().min(512)];
+        if (win.free)(a)
+            && !foreign_sector(head)
+            && !super::SIGS
+                .iter()
+                .any(|s| s.magic.len() > 2 && s.matches(head))
+            && stray_marker(j, &c[..c.len().min(8192)]).is_none()
+        {
+            starts.push(i);
+        }
+        a = next;
+    }
     let mut s = Search {
         j,
-        data,
-        grid,
-        spent: st.pos,
-        budget: (bad * BUDGET.0).clamp(BUDGET.1, BUDGET.2),
+        win,
+        starts,
+        asm: Vec::new(),
+        w: Work::new(&j.frame, true),
+        marks: vec![j.init.clone()],
+        pieces: Vec::new(),
+        weak: 0,
+        spent: 0,
+        budget: bad.saturating_mul(BUDGET.0).clamp(BUDGET.1, BUDGET.2),
     };
-    let pieces = s.search(&[], &[], 0, bad, &marks)?;
-    Some(
-        pieces
-            .iter()
-            .enumerate()
-            .map(|(k, &(a, b))| {
-                if k == 0 {
-                    (start, j.data + b as u64 - start)
-                } else {
-                    (j.data + a as u64, (b - a) as u64)
-                }
-            })
-            .collect(),
-    )
+    if !s.solve(first) {
+        return None;
+    }
+    // files are not stored in crumbs: many one-cluster pieces are chance matches
+    let crumbs = s.pieces[1..s.pieces.len().max(2) - 1]
+        .iter()
+        .filter(|p| p.1 - p.0 <= s.cluster(p.0))
+        .count();
+    if crumbs > 1 && crumbs * 3 > s.pieces.len() {
+        return None;
+    }
+    let abs = |i: usize| win.base + i as u64;
+    let mut out: Vec<(u64, u64)> = s
+        .pieces
+        .iter()
+        .map(|&(a, b)| (abs(a), (b - a) as u64))
+        .collect();
+    out[0] = (start, abs(s.pieces[0].1) - start);
+    Some(out)
 }
 
 #[cfg(test)]

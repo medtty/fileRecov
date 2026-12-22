@@ -599,7 +599,7 @@ fn scanning(ui: &mut egui::Ui, s: &mut Settings) {
             ui,
             "Rebuild files stored in pieces",
             "Photos that look damaged are checked by decoding them; when one runs into other \
-             data, the rest is looked for further on. Camera videos are joined with an index \
+             data, the rest is looked for around it. Camera videos are joined with an index \
              found on its own, and their frames are followed across the disk.",
             &mut s.rebuild_pieces,
         );

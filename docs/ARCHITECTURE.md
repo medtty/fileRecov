@@ -45,7 +45,8 @@ src/
     └── platform.rs     elevation (UAC), clock, duration formatting
 tests/
 ├── carve.rs            fake disk with every carve type, a source that disconnects
-└── fragments.rs        JPEGs and videos in pieces, a FAT volume fragmented by fatfs
+├── fragments.rs        JPEGs and videos in pieces, a FAT volume fragmented by fatfs
+└── stress.rs           ignored: real files cut at random (FRECOV_STRESS_DIR), with a score
 assets/                 app icon (embedded into the GUI at build time)
 docs/                   screenshots, design brief, this file
 ```
@@ -68,21 +69,24 @@ docs/                   screenshots, design brief, this file
    drive), writes `recover_report.csv`, then runs `repair::check` and, for damaged files,
    writes `name.repaired.ext` / `name.thumbnail.jpg` next to the original.
    Files in pieces: a JPEG whose picture data shows a stray marker, restart markers
-   out of order or an empty sector (or every JPEG, with `decode_all`) is decoded
-   (Huffman codes only; progressive refinement scans track which coefficients are
-   nonzero). If the decode fails, the piece is cut at one of the cluster boundaries
-   before the error (from `fs::cluster_grids`) and the next piece's start is tried at
-   every following boundary: a start that ends the photo wins at once, starts that
-   decode on for a cluster or more are followed afterwards, recursively, up to 8
-   pieces and a decode budget. Decoder states saved every 256 KiB let each attempt
-   resume instead of decoding from the start. When the data decodes to the end but
-   has the wrong number of blocks, `hidden_join` finds the join by a jump in the DC
-   values between rows. A camera video (`ftyp` + `mdat` with no `moov` after it) is
-   kept aside, and so is every `moov` box found on its own; after the scan each video
-   is matched with an index whose samples start at its `mdat` data and end within
-   1 MiB of its end. For H.264/HEVC tracks each sample's NAL length chain is checked
-   where the index puts it; where it fails, the next samples are searched for at
-   cluster-aligned shifts further on and the file is cut over at a boundary.
+   out of order or an empty or text sector (or every JPEG, with `decode_all`) is
+   decoded (Huffman codes only; progressive refinement scans track which coefficients
+   are nonzero). If that fails, `jpegfrag::rebuild` searches a window around the photo,
+   a small one first: the piece is cut at a cluster boundary (from `fs::cluster_grids`)
+   and every cluster in the window that is not part of a sound photo is tried as the
+   next piece. A join is scored by the DC values after it: their distance from the
+   blocks above, compared with that of the two rows before the join. Good joins are
+   followed at once, at most one weak one is allowed, and a result made mostly of
+   single clusters is thrown away as chance. Saved decoder states and an undo log let
+   each attempt resume instead of decoding from the start.
+   For videos, every `moov` box is noted, at any byte offset. A `ftyp` + `mdat` with no
+   index after it is matched after the scan with an index whose samples start and end
+   within 1 MiB of its data. Each H.264/HEVC sample's NAL length chain is checked where
+   the index puts it; where it fails, the next samples are searched for at the same
+   place within a cluster, forward and then backward, and the file is cut over at the
+   boundary that best explains the clusters on both sides. A frame that can't be made
+   whole is given up, a few per video at most. Videos whose boxes are in place get a
+   sparse check of their frames (`mp4pair::recheck`).
    `Found::more` holds the pieces after the first.
    Shadow copies open like volumes (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN`);
    their quick scan keeps files that are deleted in the snapshot or missing from the live

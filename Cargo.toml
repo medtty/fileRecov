@@ -65,3 +65,7 @@ jpeg-encoder = "0.7"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# decoding photos is slow without optimisation; overflow checks stay on
+[profile.test]
+opt-level = 1

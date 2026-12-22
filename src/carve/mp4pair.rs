@@ -13,11 +13,15 @@
 //! H.264 and HEVC samples are a chain of length-prefixed NAL units that must add up to
 //! exactly the sample's size, so each video sample can be checked where the index says
 //! it is. Where one does not check out, the data continues somewhere else: the next
-//! samples are looked for further on the disk, at the same offset within a cluster
-//! that they would have had, and the video is cut over to the new place at a cluster
-//! boundary. This repeats for as many pieces as the video has.
+//! sample is looked for around that place, at the same offset within a cluster that it
+//! would have had. This repeats for as many pieces as the video has.
+//!
+//! The switch from one piece to the next can fall inside a long NAL unit, where nothing
+//! marks it. It is put at the cluster boundary that best explains the clusters on both
+//! sides (empty, text, a JPEG or the start of another file don't belong to the video),
+//! or halfway if nothing tells them apart; that damages one frame at most.
 
-use super::jpegfrag::Grid;
+use super::jpegfrag::{foreign_sector, Grid};
 use crate::reader::Reader;
 
 /// The start of a video whose `mdat` is not followed by an index.
@@ -62,7 +66,7 @@ pub(crate) fn head(r: &mut Reader, s: u64, ext: &'static str) -> Option<Head> {
         }
         if &ty == b"mdat" {
             let end = p.checked_add(size)?;
-            if end > r.len() || size == hdr {
+            if size > r.len() || size == hdr {
                 return None;
             }
             // complete files have their index right after the data
@@ -111,7 +115,7 @@ fn children<'a>(b: &'a [u8], ty: &'a [u8; 4]) -> impl Iterator<Item = &'a [u8]> 
                 0 => (b.len() - p, 8),
                 n => (n, 8),
             };
-            if size < hdr || p + size > b.len() {
+            if size < hdr || size > b.len() - p {
                 return None;
             }
             let at = p;
@@ -136,7 +140,8 @@ fn stbls(moov: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// Every sample of a track: (offset in the file, size).
+/// Every sample of a track: (offset in the file, size). Tracks whose samples all have
+/// one size (uncompressed sound: millions of samples) give one entry per chunk.
 fn samples(stbl: &[u8]) -> Option<Vec<(u64, u64)>> {
     let offsets: Vec<u64> = if let Some(t) = child(stbl, b"stco") {
         (0..be32(t, 4)? as usize)
@@ -153,25 +158,29 @@ fn samples(stbl: &[u8]) -> Option<Vec<(u64, u64)>> {
         .map(|i| Some((be32(stsc, 8 + 12 * i)?, be32(stsc, 12 + 12 * i)?)))
         .collect::<Option<_>>()?;
     let stsz = child(stbl, b"stsz")?;
-    let (fixed, count) = (be32(stsz, 4)?, be32(stsz, 8)? as usize);
-    let mut out = Vec::with_capacity(count.min(1 << 22));
-    let mut run = 0usize;
+    let (fixed, count) = (be32(stsz, 4)?, be32(stsz, 8)?);
+    let mut out = Vec::new();
+    let (mut run, mut seen) = (0usize, 0u64);
     for (c, &off) in offsets.iter().enumerate() {
         let chunk = c as u64 + 1;
         while run + 1 < runs.len() && runs[run + 1].0 <= chunk {
             run += 1;
         }
-        let per = runs.get(run).map_or(0, |r| r.1) as usize;
-        let mut at = off;
-        for _ in 0..per.min(count - out.len().min(count)) {
-            let size = if fixed != 0 {
-                fixed
-            } else {
-                be32(stsz, 12 + 4 * out.len())?
-            };
-            out.push((at, size));
-            at += size;
+        let per = runs.get(run).map_or(0, |r| r.1).min(count - seen);
+        if fixed != 0 {
+            if per > 0 {
+                off.checked_add(per * fixed)?;
+                out.push((off, per * fixed));
+            }
+        } else {
+            let mut at = off;
+            for i in seen..seen + per {
+                let size = be32(stsz, 12 + 4 * i as usize)?;
+                out.push((at, size));
+                at = at.checked_add(size)?;
+            }
         }
+        seen += per;
     }
     Some(out)
 }
@@ -214,7 +223,11 @@ pub(crate) fn video(moov: &[u8]) -> Option<Video> {
             child(inner, b"avcC")?.get(4)? & 3
         } as u64
             + 1;
+        let fixed = child(stbl, b"stsz").and_then(|t| be32(t, 4)) != Some(0);
         let mut samples = samples(stbl)?;
+        if fixed || samples.is_empty() {
+            continue;
+        }
         samples.sort_unstable();
         return Some(Video {
             samples,
@@ -268,26 +281,54 @@ fn check(r: &mut Reader, map: &Map, v: &Video, fo: u64, size: u64) -> Result<u64
     Ok(good)
 }
 
-/// Does data that looks like the start of a different file, or nothing, begin here?
-fn foreign(r: &mut Reader, at: u64) -> bool {
-    let Some(b) = r.get(at, 64) else {
-        return false;
-    };
-    b.iter().all(|&x| x == 0) || super::SIGS.iter().any(|s| s.matches(b))
+/// Could a NAL unit of the sample at the start of `b` be here? Cheap first look.
+fn nal_start(b: &[u8], v: &Video, size: u64) -> bool {
+    let ls = v.len_size as usize;
+    let len = b[..ls].iter().fold(0u64, |a, &b| a << 8 | b as u64);
+    len >= 2 && v.len_size + len <= size && nal_ok(b[ls], b[ls + 1], v.hevc)
 }
 
-/// The video `h` checked sample by sample against its index; returns its pieces on the
-/// disk (offset, length) in file order, or None if some sample can't be found.
+/// Whether the cluster at `at` holds something other than video: nothing, text, the
+/// start of a file, JPEG picture data, or a byte sequence a NAL unit can't contain
+/// (checked only when it would lie `inside` one).
+fn alien(r: &mut Reader, at: u64, cluster: u64, inside: bool) -> bool {
+    let Some(b) = r.get(at, cluster.min(64 << 10) as usize) else {
+        return false;
+    };
+    if b.as_chunks::<512>().0.iter().any(|s| foreign_sector(s))
+        || super::SIGS
+            .iter()
+            .any(|s| s.magic.len() > 2 && s.matches(b))
+    {
+        return true;
+    }
+    let (mut ff, mut stuffed) = (0, 0);
+    for i in memchr::memchr_iter(0xFF, b) {
+        ff += 1;
+        stuffed += matches!(b.get(i + 1), None | Some(0 | 0xD0..=0xD9)) as u32;
+    }
+    (ff >= 4 && ff == stuffed) || inside && b.windows(3).any(|w| w[0] == 0 && w[1] == 0 && w[2] < 3)
+}
+
+/// The video `h` checked sample by sample against its index `m`; returns its pieces on
+/// the disk (offset, length) in file order, without the index, or None if some sample
+/// can't be found.
 pub(crate) fn assemble(
     r: &mut Reader,
     h: &Head,
     v: &Video,
+    index: Option<u64>,
     grid: &dyn Grid,
     window: u64,
 ) -> Option<Vec<(u64, u64)>> {
     let mut map = Map(vec![(0, h.offset)]);
     // the data is known to be in place up to here (the end of the last NAL header read)
     let mut good = h.payload;
+    // frames that hold a whole piece of their own can't be put back: a few may be lost
+    let most_lost = 1 + v.samples.len() / 50;
+    let mut lost = 0;
+    // a piece was just added and no frame has checked out in it yet
+    let mut fresh = false;
     let mut i = 0;
     while i < v.samples.len() {
         let (fo, size) = v.samples[i];
@@ -297,110 +338,301 @@ pub(crate) fn assemble(
         match check(r, &map, v, fo, size) {
             Ok(g) => {
                 good = good.max(g);
+                fresh = false;
                 i += 1;
             }
             Err((fail, g)) => {
-                if map.0.len() >= 256 {
+                if map.0.len() >= 1024 {
                     return None;
                 }
-                let lo = good.max(g).max(map.0.last()?.0);
-                let seg = relocate(r, &map, v, i, lo, fail, grid, window)?;
+                good = good.max(g);
+                // the new piece fits from the next frame on: only this one is damaged
+                if fresh && lost < most_lost {
+                    if let Some(&(fo, size)) = v.samples.get(i + 1) {
+                        if check(r, &map, v, fo, size).is_ok() {
+                            lost += 1;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+                let delta = find_next(r, &map, v, i, good, fail, grid, window)?;
+                let seg = match switch(r, &map, v, i, (good, fail), delta, grid, true) {
+                    Some(seg) => seg,
+                    None => {
+                        lost += 1;
+                        if lost > most_lost {
+                            return None;
+                        }
+                        i += 1;
+                        switch(r, &map, v, i - 1, (good, fo + size), delta, grid, false)?
+                    }
+                };
+                map.0.push(seg);
+                fresh = true;
+            }
+        }
+    }
+    // the index follows the data: if it isn't where the last piece would put it, there
+    // is one more piece after the last frame's start
+    if let Some(m) = index {
+        let delta = m as i64 - h.end as i64;
+        let here = map.disk(h.end) as i64 - h.end as i64;
+        let cluster = cluster_at(grid, m) as i64;
+        if delta != here && (delta - here) % cluster == 0 {
+            let last = v.samples.len() - 1;
+            if let Some(seg) = switch(r, &map, v, last, (good, h.end), delta, grid, true) {
                 map.0.push(seg);
             }
         }
     }
     let segs = &map.0;
-    Some(
-        segs.iter()
-            .enumerate()
-            .map(|(k, &(f, d))| (d, segs.get(k + 1).map_or(h.end, |s| s.0) - f))
-            .collect(),
-    )
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (k, &(f, d)) in segs.iter().enumerate() {
+        let n = segs.get(k + 1).map_or(h.end, |s| s.0).checked_sub(f)?;
+        if n > 0 {
+            out.push((d, n));
+        }
+    }
+    out.iter().all(|p| p.0 + p.1 <= r.len()).then_some(out)
 }
 
-/// Where the data continues after a sample failed at file offset `fail`, the data
-/// having checked out up to `lo`: a new piece (file offset, disk offset).
+fn cluster_at(grid: &dyn Grid, at: u64) -> u64 {
+    let b = grid.next_boundary(at);
+    grid.next_boundary(b + 1) - b
+}
+
+/// Disk minus file offset of the data that continues the video after sample `i` failed
+/// at file offset `fail`. Looks for one of the next samples after the failure, forward
+/// first, then backward.
 #[allow(clippy::too_many_arguments)]
-fn relocate(
+fn find_next(
     r: &mut Reader,
     map: &Map,
     v: &Video,
     i: usize,
-    lo: u64,
+    good: u64,
     fail: u64,
     grid: &dyn Grid,
     window: u64,
+) -> Option<i64> {
+    const STEP: u64 = 256 << 10;
+    let first = (i..v.samples.len()).find(|&j| v.samples[j].0 >= fail)?;
+    // the first sample may itself be cut by the next switch: a few more are tried
+    let anchors: Vec<(u64, u64)> = v.samples[first..].iter().take(4).copied().collect();
+    let here = map.disk(fail);
+    let shift = here as i64 - fail as i64;
+    let cluster = cluster_at(grid, map.disk(good));
+    let mut best: Option<(usize, i64)> = None;
+    let fwd = (here.saturating_sub(cluster), (here + window).min(r.len()));
+    let back = (here.saturating_sub(window), here);
+    for (from, to) in [fwd, back] {
+        let mut at = from;
+        while at < to {
+            let n = (STEP + 8).min(r.len() - at) as usize;
+            let block = r.get(at, n).map(|b| b.to_vec());
+            for (k, &(fa, size)) in anchors.iter().enumerate() {
+                if best.is_some_and(|b| b.0 <= k) {
+                    break;
+                }
+                let Some(block) = &block else { break };
+                // same place within a cluster as before the switch
+                let phase = (fa as i64 + shift).rem_euclid(cluster as i64) as u64;
+                let mut x = (phase + cluster - at % cluster) % cluster;
+                while x < STEP && x + 8 <= n as u64 {
+                    let delta = (at + x) as i64 - fa as i64;
+                    if delta != shift && nal_start(&block[x as usize..], v, size) {
+                        let trial = Map(vec![(fa, at + x)]);
+                        if check(r, &trial, v, fa, size).is_ok() {
+                            best = Some((k, delta));
+                            break;
+                        }
+                    }
+                    x += cluster;
+                }
+            }
+            if best.is_some_and(|b| b.0 == 0) {
+                return best.map(|b| b.1);
+            }
+            at += STEP;
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Where the current piece ends, given that the data after it sits at `delta`: the new
+/// piece as (file offset, disk offset). `span` is the part of the file the switch is in.
+/// With `exact`, sample `i` has to check out afterwards.
+#[allow(clippy::too_many_arguments)]
+fn switch(
+    r: &mut Reader,
+    map: &Map,
+    v: &Video,
+    i: usize,
+    span: (u64, u64),
+    delta: i64,
+    grid: &dyn Grid,
+    exact: bool,
 ) -> Option<(u64, u64)> {
     let &(cf, cd) = map.0.last()?;
-    let file_of = |d: u64| cf + d - cd;
-    // the piece ends at a cluster boundary between what checked out and the failure
-    let (dlo, dfail) = (map.disk(lo), map.disk(fail));
-    let mut cuts = Vec::new();
-    let mut b = grid.next_boundary(dlo);
-    while b <= dfail && cuts.len() < 512 {
-        if b > cd {
-            cuts.push(b);
+    let lo = span.0.max(cf);
+    let cluster = cluster_at(grid, cd + lo - cf);
+    let moved = |f: u64| (f as i64 + delta) as u64;
+    let (fo, size) = v.samples[i];
+    // the NAL unit the switch may be inside of, up to where the next one starts
+    let nal_end = if fo < span.1 && span.1 <= fo + size {
+        span.1
+    } else {
+        lo
+    };
+    let mut cuts: Vec<u64> = Vec::new();
+    let mut b = grid.next_boundary(cd + lo - cf);
+    while cf + b - cd <= span.1 && cuts.len() < 8192 {
+        let f = cf + b - cd;
+        if f > cf && f as i64 + delta >= 0 {
+            let mut m = Map(map.0.clone());
+            m.0.push((f, moved(f)));
+            if !exact || fo >= span.1 || check(r, &m, v, fo, size).is_ok() {
+                cuts.push(f);
+            }
         }
         b = grid.next_boundary(b + 1);
     }
-    let &first_cut = cuts.first()?;
-    // anchor on the first sample wholly after the failure
-    let j = (i..v.samples.len()).find(|&j| v.samples[j].0 >= fail)?;
-    let (fa, _) = v.samples[j];
-    let follow = &v.samples[j..(j + 3).min(v.samples.len())];
-    // with the data shifted by `delta`, the anchor sits at fa + delta; trying every
-    // cluster-aligned start for the first cut covers every cut
-    let cluster = grid.next_boundary(first_cut + 1) - first_cut;
-    let mut s = grid.next_boundary(first_cut + 1);
-    let stop = (dfail + window).min(r.len());
-    while s + (fa - file_of(first_cut)) < stop {
-        let delta = s - file_of(first_cut);
-        s += cluster;
-        let trial = Map(vec![(0, delta)]);
-        if follow
-            .iter()
-            .any(|&(fo, n)| check(r, &trial, v, fo, n).is_err())
-        {
-            continue;
-        }
-        // which cut: the failing sample must check out across it; prefer a cut where
-        // the old place continues with empty space or another file, else the latest
-        let fits = |r: &mut Reader, c: u64| {
-            let mut m = Map(map.0.clone());
-            m.0.push((file_of(c), file_of(c) + delta));
-            let (fo, n) = v.samples[i];
-            fo >= fail || check(r, &m, v, fo, n).is_ok()
-        };
-        let mut pick = None;
-        for &c in &cuts {
-            if fits(r, c) {
-                pick = Some(c);
-                if foreign(r, c) {
-                    break;
-                }
-            }
-        }
-        if let Some(c) = pick {
-            return Some((file_of(c), file_of(c) + delta));
-        }
+    if cuts.len() < 2 {
+        return cuts.first().map(|&f| (f, moved(f)));
     }
-    None
+    // score each cut by the clusters it puts in and leaves out
+    let mut here = Vec::new();
+    let mut there = Vec::new();
+    for &f in &cuts {
+        let inside = f > lo && f + cluster <= nal_end;
+        here.push(alien(r, cd + f - cf, cluster, inside) as i64);
+        there.push(alien(r, moved(f), cluster, inside) as i64);
+    }
+    // cut k keeps `here` clusters before k and takes `there` clusters from k on
+    let mut cost: i64 = there.iter().sum();
+    let mut costs = Vec::with_capacity(cuts.len());
+    for k in 0..cuts.len() {
+        costs.push(cost);
+        cost += here[k] - there[k];
+    }
+    // ... and a good one has an alien cluster right after it here, or right before there
+    let edge = |k: usize| here[k] + if k > 0 { there[k - 1] } else { 0 };
+    let best = (0..cuts.len()).map(|k| (costs[k], -edge(k))).min()?;
+    let ties: Vec<usize> = (0..cuts.len())
+        .filter(|&k| (costs[k], -edge(k)) == best)
+        .collect();
+    // right before the first alien cluster, right after the last one, or halfway
+    let k = if here[ties[ties.len() - 1]] > 0 {
+        ties[ties.len() - 1]
+    } else if ties[0] > 0 && there[ties[0] - 1] > 0 {
+        ties[0]
+    } else {
+        ties[ties.len() / 2]
+    };
+    Some((cuts[k], moved(cuts[k])))
+}
+
+/// A video whose boxes are all in place (`size` bytes at `s`): None if its frames are
+/// too, or can't be checked; else its pieces, if they can be found.
+pub(crate) fn recheck(
+    r: &mut Reader,
+    s: u64,
+    size: u64,
+    ext: &'static str,
+    grid: &dyn Grid,
+    window: u64,
+) -> Option<Vec<(u64, u64)>> {
+    if !matches!(ext, "mp4" | "mov" | "m4v" | "3gp") {
+        return None;
+    }
+    let mut p = s;
+    let (mut moov, mut mdat) = (None, None);
+    while p + 8 <= s + size {
+        let ty: [u8; 4] = r.arr(p + 4)?;
+        let (n, hdr) = match r.u32be(p)? as u64 {
+            1 => (r.u64be(p + 8)?, 16),
+            n => (n, 8),
+        };
+        if n < hdr {
+            return None;
+        }
+        match &ty {
+            b"moov" => moov = Some((p, n)),
+            b"mdat" if mdat.is_none() => mdat = Some(p + hdr - s),
+            _ => {}
+        }
+        p = p.checked_add(n)?;
+    }
+    let ((at, n), payload) = (moov?, mdat?);
+    let v = video(&read_index(r, at, n)?)?;
+    let whole = Map(vec![(0, s)]);
+    let step = (v.samples.len() / 24).max(1);
+    let last = v.samples.last().copied();
+    let some = v.samples.iter().step_by(step).copied().chain(last);
+    let mut bad = false;
+    for (fo, n) in some {
+        bad |= fo + n > size || check(r, &whole, &v, fo, n).is_err();
+    }
+    if !bad {
+        return None;
+    }
+    let h = Head {
+        offset: s,
+        ext,
+        payload,
+        end: size,
+    };
+    // the index itself must stay where it is
+    let pieces = assemble(r, &h, &v, None, grid, window)?;
+    (pieces.len() > 1
+        && (at < s + payload || pieces.iter().any(|p| at >= p.0 && at + n <= p.0 + p.1)))
+    .then_some(pieces)
+}
+
+/// The largest index worth reading: hours of video.
+const MAX_INDEX: u64 = 64 << 20;
+
+/// An index box, or None if it is too big or unreadable.
+pub(crate) fn read_index(r: &mut Reader, at: u64, size: u64) -> Option<Vec<u8>> {
+    if size > MAX_INDEX || at.checked_add(size)? > r.len() {
+        return None;
+    }
+    let mut b = Vec::with_capacity(size as usize);
+    while (b.len() as u64) < size {
+        let n = (size - b.len() as u64).min(Reader::MAX_GET as u64) as usize;
+        b.extend_from_slice(r.get(at + b.len() as u64, n)?);
+    }
+    Some(b)
 }
 
 /// Indexes that may belong to a head: their samples start where its data starts and
 /// end where it ends, within a little padding. Best first.
-pub(crate) fn candidates(h: &Head, moovs: &[(Moov, Option<(u64, u64)>)]) -> Vec<usize> {
-    let mut c: Vec<usize> = (0..moovs.len())
-        .filter(|&i| {
-            moovs[i].1.is_some_and(|(first, last)| {
-                first == h.payload && last <= h.end && h.end - last <= 1 << 20
-            })
-        })
-        .collect();
-    c.sort_by_key(|&i| {
-        let exact = moovs[i].1.map(|s| s.1) == Some(h.end);
-        // the index is written last, usually soon after the data on the disk
-        (!exact, moovs[i].0.offset.abs_diff(h.offset + h.end))
-    });
-    c
+pub(crate) fn candidates(
+    h: &Head,
+    moovs: &[(Moov, Option<(u64, u64)>)],
+    grid: &dyn Grid,
+) -> Vec<usize> {
+    const SLACK: u64 = 1 << 20;
+    let mut c: Vec<(bool, u64, u64, usize)> = Vec::new();
+    for (i, (m, span)) in moovs.iter().enumerate() {
+        let Some((first, last)) = *span else { continue };
+        if first < h.payload || last > h.end {
+            continue;
+        }
+        let slack = (first - h.payload) + (h.end - last);
+        if slack > SLACK {
+            continue;
+        }
+        // in the file it came from, the index sits at the same place within a cluster
+        // as the end of the data
+        let end = h.offset + h.end;
+        let off = m.offset.abs_diff(end);
+        c.push((off % cluster_at(grid, end) != 0, slack, off, i));
+    }
+    c.sort_unstable();
+    c.into_iter().map(|c| c.3).collect()
 }
