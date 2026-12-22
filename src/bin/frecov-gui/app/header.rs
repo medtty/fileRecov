@@ -445,6 +445,7 @@ impl App {
                             .font(mono(12.0))
                             .color(TEXT2),
                         );
+                        self.resume_button(ui);
                     } else if self.run_state != RunState::Idle {
                         self.result_badge(ui);
                     }
@@ -498,7 +499,18 @@ impl App {
     }
 
     /// DONE / FAILED badge with the last result, and "Open folder" after a recovery.
+    fn resume_button(&mut self, ui: &mut egui::Ui) {
+        if self.can_resume()
+            && widgets::button_sized(ui, Kind::Primary, ic::PLAY, "Resume scan", true, 26.0, None)
+                .on_hover_text("Go on where the deep scan stopped; the files found so far stay")
+                .clicked()
+        {
+            self.resume_scan();
+        }
+    }
+
     pub(super) fn result_badge(&mut self, ui: &mut egui::Ui) {
+        self.resume_button(ui);
         if let Some(o) = self.last_out.clone() {
             if o.exists()
                 && self.view != View::Recovered
@@ -517,6 +529,9 @@ impl App {
             }
         }
         match &self.last_result {
+            Some(Ok(m)) if self.can_resume() => {
+                widgets::state_badge(ui, ic::STOP, "Stopped", ICE).on_hover_text(m);
+            }
             Some(Ok(m)) => {
                 widgets::state_badge(ui, ic::CHECK, "Done", MINT).on_hover_text(m);
             }

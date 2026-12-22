@@ -25,7 +25,7 @@ use super::jpegfrag::{foreign_sector, Grid};
 use crate::reader::Reader;
 
 /// The start of a video whose `mdat` is not followed by an index.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Head {
     pub offset: u64,
     pub ext: &'static str,
@@ -35,7 +35,7 @@ pub(crate) struct Head {
 }
 
 /// A `moov` box found on its own.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Moov {
     pub offset: u64,
     pub size: u64,
@@ -251,10 +251,10 @@ fn nal_ok(b0: u8, b1: u8, hevc: bool) -> bool {
 }
 
 /// File offset → disk offset, piece by piece: (file start, disk start).
-struct Map(Vec<(u64, u64)>);
+pub(super) struct Map(pub(super) Vec<(u64, u64)>);
 
 impl Map {
-    fn disk(&self, fo: u64) -> u64 {
+    pub(super) fn disk(&self, fo: u64) -> u64 {
         let k = self.0.partition_point(|s| s.0 <= fo).max(1) - 1;
         self.0[k].1 + fo - self.0[k].0
     }

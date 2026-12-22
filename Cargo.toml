@@ -2,7 +2,7 @@
 name = "frecov"
 version = "0.1.0"
 edition = "2021"
-description = "Open-source file recovery: NTFS/FAT/exFAT undelete, file carving, disk imaging and repair of damaged files"
+description = "Open-source file recovery: NTFS/FAT/exFAT/ext4 undelete, file carving, disk imaging and repair of damaged files"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/medtty/fileRecov"

@@ -104,7 +104,7 @@ pub(crate) fn quick_scan(
     };
     if targets.is_empty() || targets.iter().all(|p| !p.fs.undelete_supported()) {
         return Err(
-            "No NTFS, FAT or exFAT filesystem selected. Use Deep scan for this drive.".into(),
+            "No NTFS, FAT, exFAT or ext filesystem selected. Use Deep scan for this drive.".into(),
         );
     }
     let mut total = 0;
@@ -113,7 +113,7 @@ pub(crate) fn quick_scan(
             o.log(
                 Level::Warn,
                 format!(
-                    "Partition {} is {}: skipped (quick scan supports NTFS/FAT)",
+                    "Partition {} is {}: skipped (quick scan supports NTFS, FAT, exFAT and ext2/3/4)",
                     p.index,
                     p.fs.name()
                 ),
@@ -149,6 +149,30 @@ pub(crate) fn quick_scan(
                     if th.ready() {
                         o.send(Msg::Progress {
                             phase: format!("{phase} · reading MFT records"),
+                            done: i,
+                            total: t,
+                            bytes: false,
+                        });
+                    }
+                    !stop.load(Ordering::Relaxed)
+                })
+                .map_err(|e| format!("{e:#}"))?
+            }
+            FsKind::Ext => {
+                let f = rfs::ext::open(&sub).map_err(|e| format!("{e:#}"))?;
+                o.log(
+                    Level::Debug,
+                    format!(
+                        "ext: block size {}, {} inodes · old inodes and folders from the journal",
+                        human(f.block_size()),
+                        f.inode_count()
+                    ),
+                );
+                let mut th = Throttle::new(100);
+                f.scan(include_live, |i, t| {
+                    if th.ready() {
+                        o.send(Msg::Progress {
+                            phase: format!("{phase} · reading inodes"),
                             done: i,
                             total: t,
                             bytes: false,
@@ -261,15 +285,20 @@ pub(crate) fn deep_scan(
     let ranges = if free_only {
         o.log(
             Level::Info,
-            "Reading the FAT allocation map to find free space…",
+            "Reading the allocation maps to find free space…",
         );
         let (r, n) = rfs::unallocated(src, parts);
         if n > 0 {
-            o.log(Level::Info, format!("Free space only: skipping clusters used by existing files on {n} FAT volume(s)"));
+            o.log(
+                Level::Info,
+                format!(
+                    "Free space only: skipping clusters used by existing files on {n} volume(s)"
+                ),
+            );
         } else {
             o.log(
                 Level::Info,
-                "Free space only: no FAT volume here, so everything is searched",
+                "Free space only: no FAT, exFAT or ext volume here, so everything is searched",
             );
         }
         Some(r)
@@ -364,11 +393,12 @@ pub(crate) fn deep_scan(
                 o.send(Msg::Stats(*s));
             }
         },
-    )
-    .map_err(|e| format!("{e:#}"))?;
+    );
+    // whatever happened: a scan that goes on later doesn't find these again
     if !batch.is_empty() {
         o.send(Msg::Rows(batch));
     }
+    let n = n.map_err(|e| format!("{e:#}"))?;
     o.send(Msg::Stats(last));
     o.log(
         Level::Info,

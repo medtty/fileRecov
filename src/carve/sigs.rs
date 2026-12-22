@@ -532,7 +532,7 @@ fn pdf(r: &mut Reader, s: u64, lim: u64) -> Option<Hit> {
 
 // ---- ZIP family ----------------------------------------------------------------------
 
-fn zip_check(b: &[u8]) -> bool {
+pub(super) fn zip_check(b: &[u8]) -> bool {
     b.len() >= 30
         && le16(b, 4) <= 63
         && matches!(
@@ -542,7 +542,21 @@ fn zip_check(b: &[u8]) -> bool {
         && (1..=1024).contains(&le16(b, 26))
 }
 
-fn zip_classify(name: &[u8], ext: &mut &'static str) {
+/// The type an OpenDocument or EPUB file names in its first entry.
+pub(super) fn zip_mimetype(m: &[u8]) -> &'static str {
+    const TYPES: &[(&[u8], &str)] = &[
+        (b"application/vnd.oasis.opendocument.text", "odt"),
+        (b"application/vnd.oasis.opendocument.spreadsheet", "ods"),
+        (b"application/vnd.oasis.opendocument.presentation", "odp"),
+        (b"application/epub+zip", "epub"),
+    ];
+    TYPES
+        .iter()
+        .find(|t| m.starts_with(t.0))
+        .map_or("zip", |t| t.1)
+}
+
+pub(super) fn zip_classify(name: &[u8], ext: &mut &'static str) {
     if *ext != "zip" && *ext != "jar" {
         return;
     }
@@ -584,18 +598,7 @@ fn zip(r: &mut Reader, s: u64, lim: u64) -> Option<Hit> {
                             .get(data, csize.min(64) as usize)
                             .map(|b| b.to_vec())
                             .unwrap_or_default();
-                        let m = String::from_utf8_lossy(&m);
-                        ext = if m.starts_with("application/vnd.oasis.opendocument.text") {
-                            "odt"
-                        } else if m.starts_with("application/vnd.oasis.opendocument.spreadsheet") {
-                            "ods"
-                        } else if m.starts_with("application/vnd.oasis.opendocument.presentation") {
-                            "odp"
-                        } else if m.starts_with("application/epub+zip") {
-                            "epub"
-                        } else {
-                            "zip"
-                        };
+                        ext = zip_mimetype(&m);
                     }
                 }
                 if flags & 8 != 0 || csize == 0xFFFF_FFFF {

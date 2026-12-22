@@ -4,7 +4,9 @@
 
 First public version.
 
-- Quick scan (undelete) for NTFS, FAT12/16/32 and exFAT with names, folders and dates
+- Quick scan (undelete) for NTFS, FAT12/16/32, exFAT and ext2/3/4 with names, folders and
+  dates. On ext, inodes, extent blocks and folders are read from old copies in the journal
+- NTFS: compressed files (LZNT1), and files whose run list is spread over several records
 - Deep scan (carving) for 14 format families (40+ extensions) with format-aware end detection
 - Disk imaging with bad-sector retries and a mapfile
 - Integrity check and repair for JPEG, PNG, ZIP/Office and PDF
@@ -24,6 +26,11 @@ First public version.
 - FAT32: a deleted file that was written around a file still on the disk is rebuilt from
   the free clusters when its structure (MP4 boxes, ZIP directory, JPEG/PNG/PDF end) checks
   out that way, instead of being zero-filled where the other file sits
+- FAT and exFAT: a deleted file whose straight run doesn't fit its structure is also tried
+  around other deleted files, and JPEG, PNG and ZIP/Office by searching the free clusters
+- Deep scan: PNG and ZIP/Office files stored in pieces are rebuilt by their checksums
+- A deep scan can go on after it was stopped: "Resume scan" in the GUI, `carve --resume`
+  on the command line (also after a crash)
 - A deep scan stops when the drive disconnects or nothing can be read for 256 MiB, instead
   of searching zeros; imaging stops on a disconnect and keeps its mapfile
 - Desktop GUI with live dashboard, disk map, preview, settings and activity log

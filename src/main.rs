@@ -10,12 +10,14 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
     name = "frecov",
     version,
-    about = "Open-source file recovery: disk imaging, file carving, NTFS/FAT/exFAT undelete.\n\
+    about = "Open-source file recovery: disk imaging, file carving, undelete for NTFS, FAT, exFAT and ext2/3/4.\n\
              Sources are only ever opened read-only.",
     after_help = "SOURCE is an image file, a volume (E:), or a whole disk (disk1 or \\\\.\\PhysicalDrive1).\n\
                   Volumes and disks need an administrator terminal.\n\
@@ -95,11 +97,11 @@ enum Cmd {
         /// Don't jump past found files (finds embedded files, more duplicates)
         #[arg(long)]
         no_skip: bool,
-        /// Only search space no existing file uses (free FAT clusters; other filesystems
-        /// are searched whole). Faster and skips files that were never deleted.
+        /// Only search space no existing file uses (free clusters of FAT, exFAT and
+        /// ext volumes; others are searched whole). Faster and skips files that were never deleted.
         #[arg(long)]
         free_only: bool,
-        /// Don't rebuild photos and camera videos stored in pieces (and don't check
+        /// Don't rebuild photos, camera videos and ZIP/Office files stored in pieces (and don't check
         /// JPEG photos by decoding them)
         #[arg(long)]
         whole_only: bool,
@@ -107,8 +109,12 @@ enum Cmd {
         /// photos joined with the middle of another photo)
         #[arg(long, conflicts_with = "whole_only")]
         decode_all: bool,
+        /// Go on with a scan into the same folder that was stopped or interrupted (give the
+        /// same options again)
+        #[arg(long, requires = "output")]
+        resume: bool,
     },
-    /// Recover deleted files from NTFS, FAT and exFAT metadata (quick scan; keeps names and folders)
+    /// Recover deleted files from NTFS, FAT, exFAT and ext2/3/4 metadata (quick scan; keeps names and folders)
     Undelete {
         source: String,
         /// Folder to write recovered files to (omit to only list them)
@@ -181,6 +187,7 @@ fn run(cli: Cli) -> Result<()> {
             free_only,
             whole_only,
             decode_all,
+            resume,
         } => cmd_carve(
             &source,
             output,
@@ -192,6 +199,7 @@ fn run(cli: Cli) -> Result<()> {
             no_skip,
             free_only,
             (!whole_only, decode_all),
+            resume,
         ),
         Cmd::Undelete {
             source,
@@ -390,6 +398,7 @@ fn cmd_carve(
     no_skip: bool,
     free_only: bool,
     (fragments, decode_all): (bool, bool),
+    resume: bool,
 ) -> Result<()> {
     let types: Vec<String> = types
         .iter()
@@ -418,15 +427,7 @@ fn cmd_carve(
     if let Some(o) = &output {
         prepare_output(source, o)?;
     }
-    let mut report = match &output {
-        Some(o) => {
-            let mut f = std::io::BufWriter::new(std::fs::File::create(o.join("report.csv"))?);
-            f.write_all(csv_line(&["offset", "size", "type", "path"]).as_bytes())?;
-            Some(f)
-        }
-        None => None,
-    };
-    let opts = carve::Opts {
+    let mut opts = carve::Opts {
         start: lo,
         end: hi,
         stride: parse_size(stride)?,
@@ -435,7 +436,7 @@ fn cmd_carve(
         stop: None,
         ranges: if free_only {
             let (r, n) = fs::unallocated(&d, &partition::scan(&d));
-            eprintln!("free space only: {n} FAT volume(s) trimmed to their free clusters");
+            eprintln!("free space only: {n} volume(s) trimmed to their free clusters");
             Some(r)
         } else {
             None
@@ -451,29 +452,49 @@ fn cmd_carve(
         d.path(),
         human(total)
     );
-    let mut stats: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    let mut prog = Progress::new("carving", total, true);
+    // what makes this the same scan as an earlier one
+    let key = format!(
+        "{} bytes, {lo}..{hi}, stride {}, types {}, skip {}, free {free_only}, pieces {}, decode {}",
+        d.len(),
+        opts.stride,
+        opts.types.join(","),
+        opts.skip_found,
+        opts.fragments,
+        opts.decode_all
+    );
+    let mut log = match &output {
+        Some(o) => Some(CarveLog::open(o, key, resume)?),
+        None => None,
+    };
+    opts.checkpoint = log.as_ref().map(|l| l.checkpoint.clone());
+    let mut stats: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (ext, size) in log.iter().flat_map(|l| &l.earlier) {
+        let e = stats.entry(ext.clone()).or_default();
+        *e = (e.0 + 1, e.1 + size);
+    }
+    let pos = log.as_ref().map_or(0, |l| l.checkpoint.lock().unwrap().pos);
+    let plan = opts.plan(d.len()).into_iter();
+    let before = plan.map(|r| pos.clamp(r.0, r.1) - r.0);
+    let mut prog = Progress::new("carving", total, true).from(before.sum());
+    let log_cell = std::cell::RefCell::new(&mut log);
     let count = carve::scan(
         &d,
         &opts,
         |f| {
-            let e = stats.entry(f.ext).or_default();
+            let e = stats.entry(f.ext.to_string()).or_default();
             e.0 += 1;
             e.1 += f.size;
-            match (&output, report.as_mut()) {
-                (Some(o), Some(rep)) => {
+            match (&output, log_cell.borrow_mut().as_mut()) {
+                (Some(o), Some(log)) => {
                     let rel = format!("{}/{:012x}.{}", f.ext, f.offset, f.ext);
                     carve::extract(&d, f, &o.join(&rel))
                         .with_context(|| format!("writing {rel}"))?;
-                    rep.write_all(
-                        csv_line(&[
-                            &format!("0x{:X}", f.offset),
-                            &f.size.to_string(),
-                            f.ext,
-                            &rel,
-                        ])
-                        .as_bytes(),
-                    )?;
+                    log.add(&csv_line(&[
+                        &format!("0x{:X}", f.offset),
+                        &f.size.to_string(),
+                        f.ext,
+                        &rel,
+                    ]))?;
                 }
                 _ => {
                     eprint!("\r{:100}\r", "");
@@ -492,6 +513,9 @@ fn cmd_carve(
             Ok(())
         },
         |s| {
+            if let Some(l) = log_cell.borrow_mut().as_mut() {
+                l.save_now_and_then();
+            }
             prog.update(
                 s.searched,
                 &format!(
@@ -507,11 +531,16 @@ fn cmd_carve(
                 ),
             )
         },
-    )?;
-    prog.finish(total, &format!("found {count}"));
-    if let Some(mut r) = report {
-        r.flush()?;
+    );
+    if let Some(l) = log.as_mut() {
+        l.finish(count.is_ok())?;
     }
+    let count = count.inspect_err(|_| {
+        if output.is_some() {
+            eprintln!("\nrun the same command with --resume to go on from here");
+        }
+    })?;
+    prog.finish(total, &format!("found {count}"));
     println!("\n{:<6} {:>7} {:>11}", "type", "files", "total");
     for (ext, (n, b)) in &stats {
         println!("{ext:<6} {n:>7} {:>11}", human(*b));
@@ -524,6 +553,107 @@ fn cmd_carve(
         None => println!("{count} files found. Add -o <folder on another drive> to recover them."),
     }
     Ok(())
+}
+
+/// What `carve -o` keeps next to the files: the list of them, and while the scan runs a
+/// file that says how far it got.
+struct CarveLog {
+    report: std::io::BufWriter<std::fs::File>,
+    state: PathBuf,
+    key: String,
+    checkpoint: Arc<Mutex<carve::Checkpoint>>,
+    saved: Instant,
+    /// Type and size of the files found before the scan was interrupted.
+    earlier: Vec<(String, u64)>,
+}
+
+impl CarveLog {
+    const EVERY: Duration = Duration::from_secs(10);
+
+    fn open(dir: &Path, key: String, resume: bool) -> Result<CarveLog> {
+        let (list, state) = (dir.join("report.csv"), dir.join("scan.state"));
+        let mut text = csv_line(&["offset", "size", "type", "path"]);
+        let mut checkpoint = carve::Checkpoint::default();
+        let mut earlier = Vec::new();
+        if resume {
+            let s = std::fs::read_to_string(&state)
+                .with_context(|| format!("no unfinished scan in {} (scan.state)", dir.display()))?;
+            let (old, rest) = s.split_once('\n').unwrap_or((&s, ""));
+            if old != key {
+                bail!("the unfinished scan in this folder was of another source or had other options:\n  then: {old}\n  now:  {key}");
+            }
+            checkpoint = carve::Checkpoint::from_text(rest)?;
+            // files after the checkpoint will be found again
+            let rows = std::fs::read_to_string(&list).context("reading report.csv")?;
+            for row in rows.lines().skip(1) {
+                let mut col = row.split(',');
+                let mut next = || col.next().unwrap_or("");
+                let at = u64::from_str_radix(next().trim_start_matches("0x"), 16);
+                let (size, ext) = (next().parse(), next().to_string());
+                if let (Ok(at), Ok(size)) = (at, size) {
+                    if at < checkpoint.pos {
+                        text.push_str(row);
+                        text.push('\n');
+                        earlier.push((ext, size));
+                    }
+                }
+            }
+            checkpoint.found = earlier.len() as u64;
+            eprintln!(
+                "going on from 0x{:X}: {} files found before",
+                checkpoint.pos,
+                earlier.len()
+            );
+        } else if state.exists() {
+            eprintln!("starting over; the unfinished scan in this folder is forgotten");
+        }
+        let mut report = std::io::BufWriter::new(std::fs::File::create(list)?);
+        report.write_all(text.as_bytes())?;
+        let mut log = CarveLog {
+            report,
+            state,
+            key,
+            checkpoint: Arc::new(Mutex::new(checkpoint)),
+            saved: Instant::now(),
+            earlier,
+        };
+        log.save()?;
+        Ok(log)
+    }
+
+    fn add(&mut self, row: &str) -> std::io::Result<()> {
+        self.report.write_all(row.as_bytes())
+    }
+
+    fn save(&mut self) -> std::io::Result<()> {
+        let text = format!(
+            "{}\n{}",
+            self.key,
+            self.checkpoint.lock().unwrap().to_text()
+        );
+        // the list first: the state must not be ahead of it
+        self.report.flush()?;
+        let new = self.state.with_extension("new");
+        std::fs::write(&new, text)?;
+        std::fs::rename(&new, &self.state)?;
+        self.saved = Instant::now();
+        Ok(())
+    }
+
+    fn save_now_and_then(&mut self) {
+        if self.saved.elapsed() > Self::EVERY {
+            // a failure shows when the next file is written
+            let _ = self.save();
+        }
+    }
+
+    fn finish(&mut self, whole: bool) -> std::io::Result<()> {
+        if !whole {
+            return self.save();
+        }
+        self.report.flush()?;
+        std::fs::remove_file(&self.state)
+    }
 }
 
 struct Filter {
@@ -563,7 +693,7 @@ fn cmd_undelete(
         if !parts.is_empty() {
             print_partitions(&parts);
         }
-        bail!("no NTFS or FAT filesystem found here. Use `frecov carve` to search by file content instead.");
+        bail!("no NTFS, FAT, exFAT or ext filesystem found here. Use `frecov carve` to search by file content instead.");
     }
     if let Some(o) = &output {
         prepare_output(source, o)?;
@@ -594,7 +724,7 @@ fn cmd_undelete(
     for p in targets {
         if !p.fs.undelete_supported() {
             bail!(
-                "partition {} is {}; undelete supports NTFS, FAT12/16/32 and exFAT (use `carve`)",
+                "partition {} is {}; undelete supports NTFS, FAT12/16/32, exFAT and ext2/3/4 (use `carve`)",
                 p.index,
                 p.fs.name()
             );
@@ -610,6 +740,16 @@ fn cmd_undelete(
                     true
                 })?;
                 prog.finish(n.record_count(), "records");
+                r
+            }
+            FsKind::Ext => {
+                let e = fs::ext::open(&sub)?;
+                let mut prog = Progress::new("reading inodes", e.inode_count(), false);
+                let r = e.scan(include_live, |i, _| {
+                    prog.update(i, "inodes");
+                    true
+                })?;
+                prog.finish(e.inode_count(), "inodes");
                 r
             }
             FsKind::ExFat => fs::exfat::open(&sub)?.scan(shadow_of.is_some() || include_live)?,

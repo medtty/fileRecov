@@ -108,6 +108,17 @@ pub(crate) struct App {
     copies: std::collections::HashMap<(String, u64), Vec<Found>>,
     /// The running deep scan only looks for copies of lost entries (rows stay).
     copy_hunt: bool,
+    /// The last deep scan, while it has not run to its end.
+    paused: Option<Paused>,
+}
+
+/// A deep scan that can go on where it stopped.
+struct Paused {
+    spec: String,
+    len: u64,
+    free_only: bool,
+    /// Holds the checkpoint.
+    opts: carve::Opts,
 }
 
 impl App {
@@ -205,6 +216,7 @@ impl App {
             elevating: false,
             copies: Default::default(),
             copy_hunt: false,
+            paused: None,
         };
         // debug builds: FRECOV_OPEN_SETTINGS=<n> opens on section n of the side list
         if let Some(k) = std::env::var("FRECOV_OPEN_SETTINGS")
@@ -450,7 +462,7 @@ impl App {
                                 self.mode = Mode::Deep;
                                 self.log(
                                     Level::Info,
-                                    "No NTFS, FAT or exFAT filesystem here: Deep scan selected.",
+                                    "No NTFS, FAT, exFAT or ext filesystem here: Deep scan selected.",
                                 );
                             }
                             self.parts = parts;
@@ -613,6 +625,14 @@ impl App {
                 }
             }
             self.phase = format!("{title} finished");
+            if self
+                .paused
+                .as_ref()
+                .and_then(|p| p.opts.checkpoint.as_ref())
+                .is_some_and(|c| c.lock().unwrap().done)
+            {
+                self.paused = None;
+            }
             if std::mem::take(&mut self.copy_hunt) {
                 let n = self.match_copies();
                 let left = self.lost_count();

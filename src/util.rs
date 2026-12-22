@@ -185,6 +185,8 @@ pub struct Progress {
     start: Instant,
     last: Instant,
     bytes: bool,
+    /// Done before this run: not part of the speed.
+    before: u64,
 }
 
 impl Progress {
@@ -196,7 +198,14 @@ impl Progress {
             start: now,
             last: now - Duration::from_secs(1),
             bytes,
+            before: 0,
         }
+    }
+
+    /// Go on from `done`.
+    pub fn from(mut self, done: u64) -> Self {
+        self.before = done;
+        self
     }
 
     pub fn update(&mut self, done: u64, extra: &str) {
@@ -219,7 +228,7 @@ impl Progress {
             done as f64 * 100.0 / self.total as f64
         };
         let secs = self.start.elapsed().as_secs_f64().max(0.001);
-        let rate = done as f64 / secs;
+        let rate = done.saturating_sub(self.before) as f64 / secs;
         let eta = if rate > 0.0 && done < self.total {
             let s = ((self.total - done) as f64 / rate) as u64;
             format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)

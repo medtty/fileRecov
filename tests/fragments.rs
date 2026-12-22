@@ -564,3 +564,161 @@ fn speed_of_checking_photos() {
         );
     }
 }
+
+/// A PNG picture with one long IDAT chunk or many short ones.
+fn picture(seed: u64, chunk: usize) -> Vec<u8> {
+    let mut px = vec![0u8; 200 * 150 * 3];
+    Rng(seed).fill(&mut px);
+    let mut raw = Vec::new();
+    for row in px.chunks(200 * 3) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let data = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut add = |ty: &[u8; 4], data: &[u8]| {
+        v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let body = [ty, data].concat();
+        v.extend_from_slice(&body);
+        v.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+    };
+    add(b"IHDR", &[0, 0, 0, 200, 0, 0, 0, 150, 8, 2, 0, 0, 0]);
+    for d in data.chunks(chunk) {
+        add(b"IDAT", d);
+    }
+    add(b"IEND", &[]);
+    v
+}
+
+/// A Word document: deflated entries, one stored picture, and one entry whose size comes
+/// after its data.
+fn document(seed: u64) -> Vec<u8> {
+    let mut text = String::new();
+    let mut rng = Rng(seed);
+    for _ in 0..60_000 {
+        text.push((b'a' + rng.next() % 26) as char);
+    }
+    let picture = picture(seed + 1, 8192);
+    let files: [(&str, &[u8], bool, bool); 4] = [
+        ("[Content_Types].xml", b"<Types></Types>", true, false),
+        ("word/document.xml", text.as_bytes(), true, false),
+        ("word/media/image1.png", &picture, false, false),
+        ("word/styles.xml", &text.as_bytes()[..30_000], true, true),
+    ];
+    let (mut v, mut dir) = (Vec::new(), Vec::new());
+    for (name, data, packed, later) in files {
+        let at = v.len() as u32;
+        let body = match packed {
+            true => miniz_oxide::deflate::compress_to_vec(data, 6),
+            false => data.to_vec(),
+        };
+        let crc = crc32fast::hash(data);
+        let sizes = [crc, body.len() as u32, data.len() as u32].map(u32::to_le_bytes);
+        let sizes = sizes.concat();
+        let mut h = vec![20, 0, if later { 8 } else { 0 }, 0];
+        h.extend_from_slice(&[if packed { 8 } else { 0 }, 0, 0, 0, 0x21, 0x58]);
+        v.extend_from_slice(b"PK\x03\x04");
+        v.extend_from_slice(&h);
+        v.extend_from_slice(if later { &[0; 12] } else { &sizes });
+        v.extend_from_slice(&[name.len() as u8, 0, 0, 0]);
+        v.extend_from_slice(name.as_bytes());
+        v.extend_from_slice(&body);
+        if later {
+            v.extend_from_slice(b"PK\x07\x08");
+            v.extend_from_slice(&sizes);
+        }
+        dir.extend_from_slice(b"PK\x01\x02\x14\0");
+        dir.extend_from_slice(&h);
+        dir.extend_from_slice(&sizes);
+        dir.extend_from_slice(&[name.len() as u8, 0]);
+        dir.extend_from_slice(&[0; 12]);
+        dir.extend_from_slice(&at.to_le_bytes());
+        dir.extend_from_slice(name.as_bytes());
+    }
+    let at = v.len() as u32;
+    v.extend_from_slice(&dir);
+    v.extend_from_slice(b"PK\x05\x06\0\0\0\0\x04\0\x04\0");
+    v.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+    v.extend_from_slice(&at.to_le_bytes());
+    v.extend_from_slice(&[0, 0]);
+    v
+}
+
+/// Every place `file` can be cut in two, and a few layouts of three pieces or out of
+/// order, whose first two are `three` clusters long. What is between the pieces is noise or a part of `other`.
+fn check_pieces(file: &[u8], ext: &str, other: &[u8], three: Option<(usize, usize)>) {
+    const C: usize = 4096;
+    let clusters = file.len().div_ceil(C);
+    let at = 64 * C;
+    let mut layouts: Vec<Vec<(usize, usize)>> = (1..clusters)
+        .map(|k| vec![(at, k * C), (at + (k + 5) * C, file.len() - k * C)])
+        .collect();
+    let (a, b) = three.map_or((C, C), |t| (t.0 * C, t.1 * C));
+    let rest = file.len() - a - b;
+    layouts.push(vec![
+        (at, a),
+        (at + a + 9 * C, b),
+        (at + a + b + 20 * C, rest),
+    ]);
+    layouts.push(vec![(at, a), (at + a + 60 * C, b), (at + a + 3 * C, rest)]);
+    layouts.push(vec![(at, a + b), (at - 60 * C, rest)]);
+    let n = if three.is_some() {
+        layouts.len()
+    } else {
+        clusters - 1
+    };
+    for (i, pieces) in layouts.iter().take(n).enumerate() {
+        let mut disk = vec![0u8; 2 << 20];
+        if i % 2 == 0 {
+            Rng(i as u64 + 5).fill(&mut disk);
+        } else {
+            let n = other.len() / C * C - 2 * C;
+            for k in 0..(disk.len() / n) {
+                disk[k * n..(k + 1) * n].copy_from_slice(&other[2 * C..2 * C + n]);
+            }
+        }
+        if pieces
+            .windows(2)
+            .any(|p| p[0].0 + p[0].1 > p[1].0 && p[1].0 + p[1].1 > p[0].0)
+        {
+            continue; // the pieces of this layout would overlap
+        }
+        lay(&mut disk, file, pieces);
+        let (src, got) = scan(disk, true);
+        let f = got
+            .iter()
+            .find(|f| f.offset == at as u64)
+            .unwrap_or_else(|| panic!("{ext} in {pieces:?} not found"));
+        assert_eq!(f.ext, ext, "{pieces:?}");
+        assert!(extracted(&src, f) == file, "{pieces:?}: {:?}", f.pieces());
+    }
+}
+
+#[test]
+fn png_in_pieces_is_rebuilt() {
+    check_pieces(&picture(5, 8192), "png", &picture(6, 8192), Some((7, 5)));
+    // one chunk with all the data: only one switch can be placed in it
+    check_pieces(&picture(5, 1 << 20), "png", &picture(6, 8192), None);
+}
+
+#[test]
+fn document_in_pieces_is_rebuilt() {
+    check_pieces(&document(7), "docx", &document(9), Some((5, 12)));
+}
+
+#[test]
+fn damaged_png_and_document_are_not_made_up() {
+    for file in [picture(5, 8192), document(7)] {
+        let mut disk = vec![0u8; 4 << 20];
+        disk[8192..8192 + file.len()].copy_from_slice(&file);
+        Rng(9).fill(&mut disk[8192 + 5 * 4096..8192 + 9 * 4096]);
+        let (_, got) = scan(disk, true);
+        assert!(got.iter().all(|f| f.more.is_empty()));
+    }
+}
+
+#[test]
+fn corrupt_png_and_document_do_not_panic() {
+    scan_corrupted(&picture(5, 8192), 77);
+    scan_corrupted(&document(7), 78);
+}

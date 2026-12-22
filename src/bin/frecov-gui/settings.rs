@@ -25,7 +25,7 @@ pub struct Settings {
     pub stride: u64,
     /// Deep scan: files smaller than this are not listed (KiB; 0 = keep all).
     pub min_kib: u64,
-    /// Deep scan: rebuild photos and camera videos stored in pieces.
+    /// Deep scan: rebuild photos, camera videos and ZIP/Office files stored in pieces.
     pub rebuild_pieces: bool,
     /// Deep scan: decode every photo, not only those that look damaged.
     pub decode_all: bool,
@@ -564,7 +564,7 @@ fn scanning(ui: &mut egui::Ui, s: &mut Settings) {
         toggle_row(
             ui,
             "Only free space",
-            "Skips clusters used by existing files (FAT and exFAT). Faster, fewer duplicates.",
+            "Skips clusters used by existing files (FAT, exFAT, ext). Faster, fewer duplicates.",
             &mut s.free_only,
         );
         toggle_row(
@@ -600,7 +600,8 @@ fn scanning(ui: &mut egui::Ui, s: &mut Settings) {
             "Rebuild files stored in pieces",
             "Photos that look damaged are checked by decoding them; when one runs into other \
              data, the rest is looked for around it. Camera videos are joined with an index \
-             found on its own, and their frames are followed across the disk.",
+             found on its own, and their frames are followed across the disk. PNG and ZIP/Office files \
+             are put together by their checksums.",
             &mut s.rebuild_pieces,
         );
         ui.add_enabled_ui(s.rebuild_pieces, |ui| {
@@ -855,7 +856,7 @@ fn about_card(ui: &mut egui::Ui, info: &AboutInfo) -> Rect {
             ),
             (
                 "quick scan",
-                "NTFS · FAT12/16/32 · exFAT (names and folders kept)".into(),
+                "NTFS · FAT12/16/32 · exFAT · ext2/3/4 (names and folders kept)".into(),
             ),
             (
                 "deep scan",

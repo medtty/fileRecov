@@ -5,12 +5,17 @@
 //! Files stored in pieces are rebuilt where the format allows checking the joins:
 //! JPEG photos by decoding the picture data (`jpegfrag`), camera videos by matching
 //! a standalone index to the video data it describes and checking each frame where
-//! the index puts it (`mp4pair`).
+//! the index puts it (`mp4pair`), PNG and ZIP-based files by their checksums (`crcfrag`).
+//!
+//! A scan that was stopped or interrupted can go on from its [`Checkpoint`].
 
+mod checkpoint;
+mod crcfrag;
 mod jpegfrag;
 mod mp4pair;
 pub mod sigs;
 
+pub use checkpoint::Checkpoint;
 pub use sigs::{Hit, Sig, SIGS};
 
 use crate::device::{read_checked, read_tolerant, Source};
@@ -19,8 +24,10 @@ use anyhow::{bail, Result};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub struct Opts {
     pub start: u64,
     pub end: u64,
@@ -50,6 +57,9 @@ pub struct Opts {
     /// Cluster layout of the filesystems on the source; the pieces of a file start and
     /// end on cluster boundaries. Outside these, 4 KiB clusters from offset 0 are assumed.
     pub grids: Vec<Grid>,
+    /// Where the scan starts (default: at the beginning) and, while it runs and when it
+    /// ends, how far it got.
+    pub checkpoint: Option<Arc<Mutex<Checkpoint>>>,
 }
 
 impl Default for Opts {
@@ -68,6 +78,7 @@ impl Default for Opts {
             fragments: true,
             decode_all: false,
             grids: Vec::new(),
+            checkpoint: None,
         }
     }
 }
@@ -279,7 +290,7 @@ fn jpeg_pieces(
 }
 
 /// Parts of the disk that belong to files found whole.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct Taken(std::collections::BTreeMap<u64, u64>);
 
 impl Taken {
@@ -385,19 +396,28 @@ pub fn scan(
         pos: plan.first().map_or(0, |r| r.0),
         ..Stats::default()
     };
-    // End of the last found file: later ranges don't look for starts inside it.
-    let mut skip_to = 0u64;
+    let mut cp = match &opts.checkpoint {
+        Some(c) => c.lock().unwrap().clone(),
+        None => Checkpoint::default(),
+    };
+    if cp.done {
+        cp = Checkpoint::default();
+    }
+    st.found = cp.found;
+    let resume_at = cp.pos;
+    let publish = |cp: &Checkpoint| {
+        if let Some(c) = &opts.checkpoint {
+            *c.lock().unwrap() = cp.clone();
+        }
+    };
+    let mut published = Instant::now();
     // Bytes in a row that could not be read at all.
     let mut dead = 0u64;
     let grids = Grids(&opts.grids);
     // two-piece camera videos: starts without an index, and indexes on their own
     let pair_videos = opts.fragments && sigs.iter().any(|s| s.id == "mp4");
-    let mut taken = Taken::default();
-    let mut heads: Vec<mp4pair::Head> = Vec::new();
-    let mut moovs: Vec<mp4pair::Moov> = Vec::new();
-    let mut videos: Vec<(u64, u64)> = Vec::new();
 
-    std::thread::scope(|scope| -> Result<()> {
+    let res = std::thread::scope(|scope| -> Result<()> {
         type Pending<'s> = (
             u64,
             usize,
@@ -407,6 +427,10 @@ pub fn scan(
         'ranges: for (ri, &(rstart, end)) in plan.iter().enumerate() {
             st.range = ri + 1;
             let base = st.searched;
+            if end <= resume_at {
+                st.searched = base + (end - rstart);
+                continue;
+            }
             // Header checks stay on one grid anchored at opts.start, whatever the ranges.
             let align = |x: u64| opts.start + (x - opts.start).div_ceil(stride) * stride;
             // Read only as far as this range needs (plus header look-ahead): free ranges
@@ -417,9 +441,9 @@ pub fn scan(
                     .min(CHUNK + PAD)
                     .min((end - p) as usize + PAD)
             };
-            let mut pos = align(rstart);
-            if opts.skip_found && skip_to > pos {
-                pos = align(skip_to);
+            let mut pos = align(rstart.max(resume_at));
+            if opts.skip_found && cp.skip_to > pos {
+                pos = align(cp.skip_to);
             }
             while pos < end {
                 if opts
@@ -502,7 +526,7 @@ pub fn scan(
                             continue;
                         };
                         if let Some(size) = mp4pair::moov_at(&data[k..]) {
-                            moovs.push(mp4pair::Moov {
+                            cp.moovs.push(mp4pair::Moov {
                                 offset: pos + k as u64,
                                 size,
                             });
@@ -528,7 +552,18 @@ pub fn scan(
                             reader.preload(pos, data);
                             preloaded = true;
                         }
-                        let hit = (sig.carve)(&mut reader, off, lim);
+                        let mut hit = (sig.carve)(&mut reader, off, lim);
+                        let mut joined = None;
+                        if let Some(k) = crcfrag::Kind::of(sig.id).filter(|_| opts.fragments) {
+                            let wrong = |h: &Hit| {
+                                k == crcfrag::Kind::Zip
+                                    && crcfrag::zip_shifted(&mut reader, off, h.size)
+                            };
+                            if hit.as_ref().is_none_or(wrong) {
+                                joined = crcfrag::rebuild(&mut reader, k, off, sig.max, &grids);
+                                hit = hit.filter(|_| joined.is_none());
+                            }
+                        }
                         let got = if opts.fragments && sig.id == "jpg" {
                             let read = |o: u64, k: usize| span(src, pos, data, o, k);
                             jpeg_pieces(
@@ -538,7 +573,7 @@ pub fn scan(
                                 hit.map(|h| h.size),
                                 &read,
                                 &grids,
-                                &taken,
+                                &cp.taken,
                                 opts.decode_all,
                             )
                             .map(|p| (p.size, "jpg", p.more, p.sound))
@@ -552,6 +587,9 @@ pub fn scan(
                                 .flatten();
                             let more = pieces.map_or(Vec::new(), |p| p[1..].to_vec());
                             Some((h.size, h.ext, more, false))
+                        } else if let Some((p, ext)) = joined {
+                            let size = p.iter().map(|x| x.1).sum();
+                            Some((size, ext, p[1..].to_vec(), true))
                         } else {
                             None
                         };
@@ -559,7 +597,7 @@ pub fn scan(
                             if pair_videos && sig.id == "mp4" {
                                 if let Some(brand) = reader.arr::<4>(off + 8) {
                                     let ext = sigs::mp4_ext(&brand);
-                                    heads.extend(mp4pair::head(&mut reader, off, ext));
+                                    cp.heads.extend(mp4pair::head(&mut reader, off, ext));
                                 }
                             }
                             st.rejected += 1;
@@ -578,15 +616,15 @@ pub fn scan(
                         on_found(&f)?;
                         st.found += 1;
                         if sound {
-                            taken.add(&f);
+                            cp.taken.add(&f);
                         }
                         if sig.id == "mp4" {
-                            videos.push((off, off + size));
+                            cp.videos.push((off, off + size));
                         }
                         if opts.skip_found {
                             // a gap between two pieces may hold other files
                             let e = f.first_end();
-                            skip_to = skip_to.max(e);
+                            cp.skip_to = cp.skip_to.max(e);
                             let aligned = align(e);
                             if aligned >= pos + limit {
                                 next = aligned;
@@ -604,22 +642,32 @@ pub fn scan(
                 pos = next;
                 st.pos = pos.min(end);
                 st.searched = base + (pos.clamp(rstart, end) - rstart);
+                (cp.pos, cp.found) = (st.pos, st.found);
+                if published.elapsed() > Duration::from_secs(2) {
+                    publish(&cp);
+                    published = Instant::now();
+                }
                 progress(&st);
             }
             st.searched = base + (end - rstart);
             st.pos = end;
         }
         Ok(())
-    })?;
+    });
+    // also when the drive went away: the scan can go on once it is back
+    publish(&cp);
+    res?;
     let stopped = opts
         .stop
         .as_ref()
         .is_some_and(|s| s.load(Ordering::Relaxed));
-    if !stopped && !heads.is_empty() {
+    if !stopped && !cp.heads.is_empty() {
         // indexes inside complete videos belong to those
-        moovs.retain(|m| !videos.iter().any(|v| (v.0..v.1).contains(&m.offset)));
+        cp.moovs
+            .retain(|m| !cp.videos.iter().any(|v| (v.0..v.1).contains(&m.offset)));
         let mut r = Reader::new(src);
-        let spans: Vec<_> = moovs
+        let spans: Vec<_> = cp
+            .moovs
             .iter()
             .map(|m| {
                 let b = mp4pair::read_index(&mut r, m.offset, m.size);
@@ -628,7 +676,7 @@ pub fn scan(
             .collect();
         let grids = Grids(&opts.grids);
         let mut used = vec![false; spans.len()];
-        for h in &heads {
+        for h in &cp.heads {
             if !(opts.types.is_empty() || opts.types.iter().any(|t| t == "mp4" || t == h.ext)) {
                 continue;
             }
@@ -669,8 +717,40 @@ pub fn scan(
             }
         }
     }
+    if !stopped {
+        (cp.found, cp.done) = (st.found, true);
+        publish(&cp);
+    }
     progress(&st);
     Ok(st.found)
+}
+
+/// Put one deleted JPEG, PNG or ZIP-based file that starts at `off` back together by its
+/// content alone.
+pub fn rebuild_at(src: &dyn Source, off: u64, ext: &str, grid: Grid) -> Option<Found> {
+    let id = match ext {
+        "jpeg" | "jpe" | "jfif" => "jpg",
+        e => SIGS.iter().find(|s| s.exts.contains(&e)).map(|s| s.id)?,
+    };
+    if !matches!(id, "jpg" | "png" | "zip") {
+        return None;
+    }
+    let opts = Opts {
+        start: off,
+        end: off + 1,
+        types: vec![id.into()],
+        read_ahead: false,
+        decode_all: true,
+        grids: vec![grid],
+        ..Default::default()
+    };
+    let mut found = None;
+    let take = |f: &Found| {
+        found = Some(f.clone());
+        Ok(())
+    };
+    scan(src, &opts, take, |_| {}).ok()?;
+    found.filter(|f| f.offset == off)
 }
 
 /// Copy a found file out of the source.

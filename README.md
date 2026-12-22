@@ -6,7 +6,7 @@
 
 <p align="center">
   Free, open-source file recovery for Windows.<br>
-  Undelete from NTFS, FAT and exFAT, carve files from raw disks, image failing drives,
+  Undelete from NTFS, FAT, exFAT and ext4, carve files from raw disks, image failing drives,
   and check or repair what comes back.
 </p>
 
@@ -33,8 +33,8 @@ save recovered files anywhere on it.
 
 | | |
 |---|---|
-| **Quick scan** | Reads the filesystem's own records (NTFS MFT, FAT and exFAT directories), so deleted files come back with their names, folders and dates. Takes seconds. Files from an emptied Recycle Bin get their original names back. |
-| **Deep scan** | Searches the raw disk for file signatures. Works after a format or when the filesystem is gone. Each format is parsed to find where the file really ends. Photos and camera videos stored in pieces are put back together. |
+| **Quick scan** | Reads the filesystem's own records (NTFS MFT, FAT and exFAT directories, the ext4 journal), so deleted files come back with their names, folders and dates. Takes seconds. Files from an emptied Recycle Bin get their original names back. |
+| **Deep scan** | Searches the raw disk for file signatures. Works after a format or when the filesystem is gone. Each format is parsed to find where the file really ends. Photos, camera videos and ZIP/Office files stored in pieces are put back together. A stopped scan can go on later. |
 | **Preview before recovering** | Click a file to see it, read straight from the drive: photos (also HEIC and camera RAW), a frame of a video, page 1 of a PDF, the text of Word, Excel, PowerPoint and text files. Browse everything as a grid of thumbnails. |
 | **Disk image** | Copies a failing drive to an image file first: the good areas, then retries of the bad ones, with a mapfile, like GNU ddrescue. Scans then read the copy. |
 | **Check and repair** | Checks recovered JPEG, PNG, PDF, ZIP and Office files and writes repaired copies of damaged ones. |
@@ -69,6 +69,10 @@ physical disks need them; the app has a **Restart as admin** button.
 While a scan runs you see its speed, time left, how many signatures matched, and a map of
 the disk showing what was searched and where files were found. If the drive stops
 responding, the scan stops and says so instead of carrying on through unreadable space.
+A deep scan that was stopped goes on with **Resume scan**, as long as the window stays
+open. On the command line, `frecov carve -o <folder>` saves how far it got every few
+seconds; the same command with `--resume` goes on from there, also after a crash or a
+restart.
 The activity log at the bottom shows what happens underneath and can be saved.
 
 Each result has a status:
@@ -122,7 +126,9 @@ back. These are the things that still help:
   the whole picture decodes and ends exactly where it should. For H.264 and HEVC video,
   frecov finds the index (`moov`), checks every frame where the index says it is, and
   where the frames stop making sense looks for the rest elsewhere on the disk. Rebuilt
-  files are marked with the offset of every piece. Turn it off in Settings › Scanning
+  files are marked with the offset of every piece. PNG, ZIP and Office files carry
+  checksums: where one is wrong, the clusters nearby that would continue the file are
+  tried until it is right. Turn it all off in Settings › Scanning
   or with `frecov carve --whole-only`.
 
   What it can't do: a photo joined with the middle of another photo can look whole, so
@@ -130,7 +136,10 @@ back. These are the things that still help:
   which decodes at about 70 MB/s. A cut inside a video frame can't always be placed
   exactly, and a frame that lost a whole piece can't be repaired: a few frames may show
   damage. A video whose index is gone, itself split, or never written because recording
-  stopped abruptly can't be put back together this way. Tested with photos and videos
+  stopped abruptly can't be put back together this way. In a PNG or ZIP, one part (a
+  PNG chunk, a file inside the ZIP) that was itself cut in more than one place can't be
+  either: a ZIP holding one big file rarely comes back, a document with many parts often
+  does. Tested with photos and videos
   from common encoders cut at random (`tests/stress.rs`) and a FAT volume fragmented by
   a real allocator, but no real fragmented card yet.
 - **Videos without an index.** A video recovered without its end usually can't play,
@@ -176,7 +185,9 @@ frecov carve F:\rescue\card.img -o F:\rescue\carved
 
 ## Supported
 
-**Quick scan:** NTFS, FAT12, FAT16, FAT32 and exFAT (SD cards over 32 GB, most cameras).
+**Quick scan:** NTFS (also compressed files), FAT12, FAT16, FAT32 and exFAT (SD cards
+over 32 GB, most cameras), ext3 and ext4 (Linux). ext2 is read too, but has no journal,
+so little is found there.
 
 **Deep scan:**
 
@@ -191,15 +202,20 @@ frecov carve F:\rescue\card.img -o F:\rescue\carved
 
 **Known limits**
 
-- Apart from JPEG photos and H.264/HEVC videos, a deep scan reads each file as one
-  continuous piece. Others that were stored in fragments come out damaged; the repair
-  step saves what it can.
-- On FAT, deleting a file erases the map of where its pieces were, so frecov assumes
-  they are in one run. On FAT32 it also tries skipping over files that are still there,
-  and keeps that layout when the file's own structure (MP4, ZIP/Office, JPEG, PNG, PDF)
-  says it is right.
-- Not supported yet: ext4 and macOS filesystems, NTFS compressed or encrypted files,
-  resuming a stopped scan.
+- Apart from JPEG, PNG, ZIP/Office and H.264/HEVC videos, a deep scan reads each file as
+  one continuous piece. Others that were stored in fragments come out damaged; the
+  repair step saves what it can.
+- On FAT, deleting a file erases the map of where its pieces were. frecov first assumes
+  one run; if the file's own structure (MP4, ZIP/Office, JPEG, PNG, PDF) says that is
+  wrong, it tries skipping over files that are still there, then over other deleted
+  files, then (JPEG, PNG, ZIP/Office) searches the free clusters nearby. For other types
+  nothing tells whether the guess is right.
+- On ext4, deleting a file erases where it was. The names and places come from old copies
+  in the journal, which newer changes overwrite, so only recent deletes come back with
+  their names. Stop using the drive at once; for the rest there is the deep scan. Tested
+  on volumes made with e2fsprogs, not yet on a disk from daily use.
+- Files encrypted by Windows (EFS) or ext4 can't be read without the owner's key.
+- macOS filesystems (APFS, HFS+) can only be deep-scanned.
 - Some previews need free codecs from the Microsoft Store: HEIF Image Extensions for
   HEIC, HEVC Video Extensions for many phone videos, Raw Image Extension for RAW files
   without an embedded preview.
@@ -219,7 +235,8 @@ The programs end up in `target\release\`. The library and the command-line tool 
 build on Linux: `cargo build --release --no-default-features`.
 
 The tests build their own disks: NTFS volumes byte by byte, FAT12/16/32 images with
-deleted and fragmented files, exFAT volumes, a fake disk holding every deep-scan type, a
+deleted and fragmented files, exFAT volumes, ext3 and ext4 volumes with wiped inodes
+(`tests/fixtures/make_ext.py`), a fake disk holding every deep-scan type, a
 drive with bad sectors and one that disconnects, and intact, cut-short and corrupted
 samples of every format the repair step handles.
 

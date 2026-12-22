@@ -33,7 +33,12 @@ impl FsKind {
     pub fn undelete_supported(self) -> bool {
         matches!(
             self,
-            FsKind::Ntfs | FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat
+            FsKind::Ntfs
+                | FsKind::Fat12
+                | FsKind::Fat16
+                | FsKind::Fat32
+                | FsKind::ExFat
+                | FsKind::Ext
         )
     }
 }

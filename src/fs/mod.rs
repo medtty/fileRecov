@@ -2,9 +2,12 @@
 //! and timestamps, unlike carving.
 
 pub mod exfat;
+pub mod ext;
 pub mod fat;
 pub mod ntfs;
+pub mod packed;
 pub mod recycle;
+mod relayout;
 pub mod shape;
 
 use crate::device::{read_tolerant, Source, SubSource};
@@ -62,11 +65,13 @@ pub enum Extents {
     None,
     Resident(Vec<u8>),
     Runs(Vec<Run>),
+    /// Compressed by NTFS.
+    Packed(packed::Packed),
 }
 
 #[derive(Clone, Debug)]
 pub struct FoundFile {
-    /// MFT record number (NTFS) or first cluster (FAT).
+    /// MFT record number (NTFS), inode number (ext) or first cluster (FAT, exFAT).
     pub id: u64,
     /// `/`-separated path inside the filesystem.
     pub path: String,
@@ -135,6 +140,16 @@ pub fn write_content(src: &dyn Source, f: &FoundFile, out: &mut impl Write) -> i
     match &f.extents {
         Extents::None => {}
         Extents::Resident(d) => out.write_all(&d[..d.len().min(f.size as usize)])?,
+        Extents::Packed(p) => {
+            let mut buf = vec![0u8; 1 << 20];
+            let mut at = 0;
+            while at < f.size {
+                let n = (f.size - at).min(buf.len() as u64) as usize;
+                bad += p.read_at(src, at, &mut buf[..n]);
+                out.write_all(&buf[..n])?;
+                at += n as u64;
+            }
+        }
         Extents::Runs(runs) => {
             let mut left = f.size;
             let mut buf = vec![0u8; 1 << 20];
@@ -165,10 +180,7 @@ pub fn write_content(src: &dyn Source, f: &FoundFile, out: &mut impl Write) -> i
     Ok(bad)
 }
 
-/// Areas of `src` that can still hold deleted data: the free clusters of FAT and exFAT partitions,
-/// all of any other partition (free-space maps for NTFS etc. are not read yet), and disk
-/// space outside every partition. Returns the ranges and how many FAT volumes were trimmed.
-/// Cluster layout of each FAT, exFAT and NTFS volume, for rebuilding files stored in
+/// Cluster layout of each FAT, exFAT, NTFS and ext volume, for rebuilding files stored in
 /// pieces (which start and end on cluster boundaries).
 pub fn cluster_grids(src: &dyn Source, parts: &[Partition]) -> Vec<crate::carve::Grid> {
     parts
@@ -180,6 +192,7 @@ pub fn cluster_grids(src: &dyn Source, parts: &[Partition]) -> Vec<crate::carve:
                 FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => fat::open(&sub).ok()?.data_area(),
                 FsKind::ExFat => exfat::open(&sub).ok()?.data_area(),
                 FsKind::Ntfs => (0, ntfs::open(&sub).ok()?.cluster_size()),
+                FsKind::Ext => (0, ext::open(&sub).ok()?.block_size()),
                 _ => return None,
             };
             Some(crate::carve::Grid {
@@ -192,6 +205,10 @@ pub fn cluster_grids(src: &dyn Source, parts: &[Partition]) -> Vec<crate::carve:
         .collect()
 }
 
+/// Areas of `src` that can still hold deleted data: the free clusters of FAT, exFAT and
+/// ext partitions, all of any other partition (the free-space map of NTFS is not read
+/// yet), and disk space outside every partition. Returns the ranges and how many volumes
+/// were trimmed.
 pub fn unallocated(src: &dyn Source, parts: &[Partition]) -> (Vec<(u64, u64)>, usize) {
     let mut out = Vec::new();
     let mut trimmed = 0;
@@ -209,6 +226,7 @@ pub fn unallocated(src: &dyn Source, parts: &[Partition]) -> (Vec<(u64, u64)>, u
                 fat::open(&sub).ok().map(|f| f.free_ranges())
             }
             FsKind::ExFat => exfat::open(&sub).ok().map(|f| f.free_ranges()),
+            FsKind::Ext => ext::open(&sub).ok().map(|f| f.free_ranges()),
             _ => None,
         };
         match free {

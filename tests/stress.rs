@@ -61,10 +61,12 @@ fn random_fragmentation() {
         .filter_map(|e| {
             let p = e.unwrap().path();
             let ext = p.extension()?.to_str()?.to_string();
-            ["jpg", "mp4", "mov"].contains(&ext.as_str()).then(|| {
-                let name = p.file_name().unwrap().to_str().unwrap().to_string();
-                (name, std::fs::read(&p).unwrap())
-            })
+            ["jpg", "mp4", "mov", "png", "zip", "docx"]
+                .contains(&ext.as_str())
+                .then(|| {
+                    let name = p.file_name().unwrap().to_str().unwrap().to_string();
+                    (name, std::fs::read(&p).unwrap())
+                })
         })
         .collect();
     files.sort();
@@ -143,7 +145,9 @@ fn random_fragmentation() {
                 // a cut inside a video frame can't always be placed exactly
                 let near = |b: &[u8]| {
                     let off = b.iter().zip(file).filter(|(a, b)| a != b).count();
-                    !name.ends_with("jpg") && b.len() == file.len() && off < file.len() / 20
+                    (name.ends_with("mp4") || name.ends_with("mov"))
+                        && b.len() == file.len()
+                        && off < file.len() / 20
                 };
                 let r = match f {
                     Some(f) if &bytes(f) == file => 0,

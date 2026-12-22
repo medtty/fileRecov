@@ -6,11 +6,14 @@ src/
 ├── device.rs           read-only sources: image files, volumes (E:), disks (diskN);
 │                       sector-aligned reads, tolerant reads that skip bad sectors
 ├── reader.rs           buffered random-access reader over a Source
-├── partition.rs        MBR / GPT parsing, filesystem detection (NTFS, FAT, exFAT, ISO9660 …)
+├── partition.rs        MBR / GPT parsing, filesystem detection (NTFS, FAT, exFAT, ext, ISO9660 …)
 ├── fs/
 │   ├── mod.rs          FoundFile, data runs, status (good / partial / overwritten)
 │   ├── ntfs.rs         MFT walk: deleted records, data runs, $Bitmap reuse check
+│   ├── packed.rs       NTFS compressed files (LZNT1)
+│   ├── ext.rs          ext2/3/4: inodes, extents, folders, old copies of them in the journal
 │   ├── fat.rs          FAT12/16/32 directory walk, deleted entries, contiguity guess
+│   ├── relayout.rs     other cluster layouts for deleted FAT/exFAT files that don't fit
 │   ├── recycle.rs      Recycle Bin $I records: original names for $R files
 │   ├── shape.rs        structure checks (MP4 boxes, ZIP directory, file tails) used to
 │                       pick a deleted FAT file's cluster layout
@@ -20,6 +23,8 @@ src/
 │                       first-byte prefilter, header match, carve
 │   ├── sigs.rs         one entry per file type: header bytes + format-aware end finder
 │   ├── jpegfrag.rs     JPEG Huffman check (baseline, progressive), multi-piece rebuild
+│   ├── crcfrag.rs      PNG and ZIP in pieces: places the cuts by the files' checksums
+│   ├── checkpoint.rs   how far a scan got, as text; a later scan goes on from it
 │   └── mp4pair.rs      joins videos with a standalone moov, follows fragmented samples
 ├── repair.rs           integrity check and repair for JPEG, PNG, ZIP/Office, PDF;
 │                       salvage of embedded camera previews from overwritten photos
@@ -44,8 +49,9 @@ src/
     ├── widgets.rs      buttons, fields, toggles, badges, step bar, disk map
     └── platform.rs     elevation (UAC), clock, duration formatting
 tests/
-├── carve.rs            fake disk with every carve type, a source that disconnects
-├── fragments.rs        JPEGs and videos in pieces, a FAT volume fragmented by fatfs
+├── carve.rs            fake disk with every carve type, a source that disconnects, resuming
+├── ext.rs              undelete on ext3/ext4 images made by fixtures/make_ext.py
+├── fragments.rs        JPEGs, PNGs, ZIPs and videos in pieces, a FAT volume fragmented by fatfs
 └── stress.rs           ignored: real files cut at random (FRECOV_STRESS_DIR), with a score
 assets/                 app icon (embedded into the GUI at build time)
 docs/                   screenshots, design brief, this file
@@ -64,7 +70,9 @@ docs/                   screenshots, design brief, this file
    rejects most offsets with one lookup; the rest are checked against all signatures, and on a match lets that type's end finder walk the format's
    own structure (JPEG markers, PNG chunks, MP4 boxes, ZIP central directory …) to find
    the exact length. The chunk already in memory is reused, so walking a file costs no
-   extra disk reads. On FAT, clusters in use can be skipped (free space only).
+   extra disk reads. On FAT, exFAT and ext, clusters in use can be skipped (free space
+   only). After each chunk the state goes into `Opts::checkpoint`: the offset, and what is
+   kept for later (video starts and indexes, space of files found whole).
 4. **Recover** copies each selected file to the output folder (never on the source
    drive), writes `recover_report.csv`, then runs `repair::check` and, for damaged files,
    writes `name.repaired.ext` / `name.thumbnail.jpg` next to the original.
@@ -87,6 +95,11 @@ docs/                   screenshots, design brief, this file
    boundary that best explains the clusters on both sides. A frame that can't be made
    whole is given up, a few per video at most. Videos whose boxes are in place get a
    sparse check of their frames (`mp4pair::recheck`).
+   PNG chunks and ZIP entries carry a CRC. `crcfrag::rebuild` follows them until one is
+   wrong, tries every cluster shift nearby that puts a plausible header where the next
+   record is due, and finds the cut by combining the CRCs of the old and new sides (or by
+   unpacking, for deflated entries). The size of an entry that doesn't state it is looked
+   up in the ZIP directory.
    `Found::more` holds the pieces after the first.
    Shadow copies open like volumes (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN`);
    their quick scan keeps files that are deleted in the snapshot or missing from the live

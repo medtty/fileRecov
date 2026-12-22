@@ -265,6 +265,7 @@ impl App {
         let Some((spec, src)) = self.loaded.clone() else {
             return;
         };
+        self.paused = None;
         self.rows.clear();
         self.row_t.clear();
         self.counts.clear();
@@ -299,8 +300,15 @@ impl App {
                         .map(|t| t.0.to_string())
                         .collect()
                 };
-                let opts = self.deep_opts(start, end, types);
+                let mut opts = self.deep_opts(start, end, types);
+                opts.checkpoint = Some(Arc::default());
                 let free = self.cfg.free_only;
+                self.paused = Some(Paused {
+                    spec,
+                    len: src.len(),
+                    free_only: free,
+                    opts: opts.clone(),
+                });
                 self.start_job(JobKind::Deep, "Deep scan", move |o, stop| {
                     deep_scan(&*src, &parts, opts, free, o, stop)
                 });
@@ -313,6 +321,33 @@ impl App {
                 self.start_job(JobKind::Image, "Imaging", move |o, stop| {
                     make_image(&*src, &spec, start, end, &out, retries, block, o, stop)
                 });
+            }
+        }
+    }
+
+    /// Is there an unfinished deep scan of the open source?
+    pub(super) fn can_resume(&self) -> bool {
+        self.job.is_none()
+            && match (&self.paused, &self.loaded) {
+                (Some(p), Some((spec, src))) => p.spec == *spec && p.len == src.len(),
+                _ => false,
+            }
+    }
+
+    /// Go on with the deep scan that was stopped; its results stay in the list.
+    pub(super) fn resume_scan(&mut self) {
+        let (Some(p), Some((_, src))) = (&self.paused, self.loaded.clone()) else {
+            return;
+        };
+        let (opts, free) = (p.opts.clone(), p.free_only);
+        let parts = self.parts.clone();
+        self.view = View::Results;
+        self.start_job(JobKind::Deep, "Deep scan", move |o, stop| {
+            deep_scan(&*src, &parts, opts, free, o, stop)
+        });
+        if let Some(m) = &mut self.map {
+            for off in self.rows.iter().filter_map(|r| r.first_offset()) {
+                m.add_found(off);
             }
         }
     }
@@ -367,5 +402,95 @@ impl App {
                 &*src, &spec, rows, &out, report, repair_on, salvage_on, o, stop,
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(app: &mut App) {
+        let t = Instant::now();
+        while app.job.is_some() {
+            assert!(t.elapsed() < Duration::from_secs(30), "the scan hangs");
+            app.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The texts drawn by the strip above the results.
+    fn drawn(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            out.clear();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| app.map_strip(ui));
+            frame.textures_delta.clear();
+            frame.shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+        }
+        out
+    }
+
+    fn offsets(app: &App) -> Vec<Option<u64>> {
+        app.rows.iter().map(|r| r.first_offset()).collect()
+    }
+
+    #[test]
+    fn stopped_deep_scan_goes_on() {
+        // a small GIF every 700 KiB
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        gif.extend_from_slice(
+            b"\x21\xf9\x04\0\0\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0;",
+        );
+        let mut disk = vec![0u8; 24 << 20];
+        for at in (0..disk.len() - 4096).step_by(700 << 10) {
+            disk[at..at + gif.len()].copy_from_slice(&gif);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.bin");
+        std::fs::write(&path, &disk).unwrap();
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = App::new(&ctx);
+        app.cfg = Settings::default();
+        let spec = path.to_str().unwrap().to_string();
+        let src = Arc::new(DiskSource::open(&spec).unwrap());
+        app.loaded = Some((spec, src));
+        app.mode = Mode::Deep;
+        app.start_scan();
+        wait(&mut app);
+        let whole = offsets(&app);
+        assert_eq!(whole.len(), (disk.len() - 4096).div_ceil(700 << 10));
+        assert!(!app.can_resume());
+        assert!(!drawn(&mut app, &ctx).iter().any(|t| t.contains("RESUME")));
+
+        app.start_scan();
+        app.job
+            .as_ref()
+            .unwrap()
+            .stop
+            .store(true, Ordering::Relaxed);
+        wait(&mut app);
+        assert!(!app.rows.is_empty() && app.rows.len() < whole.len());
+        assert!(app.can_resume());
+        let texts = drawn(&mut app, &ctx);
+        assert!(texts.iter().any(|t| t.contains("RESUME")), "{texts:?}");
+
+        app.resume_scan();
+        wait(&mut app);
+        assert_eq!(offsets(&app), whole);
+        assert!(!app.can_resume());
     }
 }

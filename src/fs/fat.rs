@@ -1,11 +1,10 @@
 //! FAT12/16/32: deleted directory entries keep the name (minus its first byte, which
 //! long-file-name entries let us restore), size, start cluster and timestamp. The FAT
 //! chain is cleared on delete, so data is assumed contiguous from the start cluster,
-//! the same assumption TestDisk and PhotoRec make. When that straight run crosses
-//! clusters in use and the file's structure does not hold together, the layout that
-//! skips the used clusters is tried too (see `Fat::better_layout`).
+//! the same assumption TestDisk and PhotoRec make. Where the file's structure does not
+//! hold together that way, other layouts are tried (see `relayout`).
 
-use super::{push_run, shape, Extents, FoundFile, Run, Status};
+use super::{push_run, relayout, Extents, FoundFile, Status};
 use crate::device::{read_exact_at, read_tolerant, Source};
 use crate::partition::FsKind;
 use crate::util::{extension_of, fat_to_unix};
@@ -422,43 +421,6 @@ impl<'a> Fat<'a> {
         })
     }
 
-    /// A deleted file whose straight run of clusters crosses clusters now in use was often
-    /// written around a file that is still there, so its data continues in the next free
-    /// clusters. Take that layout when the file's structure checks out with it and not
-    /// with the straight run (where the used clusters would be zero-filled holes).
-    fn better_layout(
-        &self,
-        name: &str,
-        c: u32,
-        n: u32,
-        size: u64,
-        st: Status,
-        runs: &mut Vec<Run>,
-    ) -> Status {
-        if st != Status::Partial || !self.free(c) {
-            return st;
-        }
-        let ext = extension_of(name);
-        if shape::check_runs(self.src, runs, &ext, size) != Some(false) {
-            return st;
-        }
-        let mut alt = Vec::new();
-        let (mut k, mut got) = (c, 0);
-        while got < n && self.valid(k) {
-            if self.free(k) {
-                push_run(&mut alt, Some(self.coff(k)), self.cs);
-                got += 1;
-            }
-            k += 1;
-        }
-        if got == n && shape::check_runs(self.src, &alt, &ext, size) == Some(true) {
-            *runs = alt;
-            Status::Good
-        } else {
-            st
-        }
-    }
-
     fn starts_with(&self, c: u32, (off, magic): (usize, &[u8])) -> bool {
         let mut b = [0u8; 16];
         self.valid(c)
@@ -525,7 +487,7 @@ impl<'a> Fat<'a> {
                         });
                         k = j;
                     }
-                    self.better_layout(&e.name, c, n, size, st, &mut runs)
+                    st
                 }
                 None => Status::Unsupported("start cluster out of range"),
             }
@@ -599,6 +561,14 @@ impl<'a> Fat<'a> {
                 }
             }
         }
+        let space = relayout::Space {
+            src: self.src,
+            base: self.data_start,
+            cluster: self.cs,
+            end: self.fat.len() as u32,
+            used: &|c| !self.free(c),
+        };
+        relayout::fix(&space, &mut out);
         Ok(out)
     }
 }
@@ -780,6 +750,86 @@ mod tests {
         let out = dir.path().join("x");
         crate::fs::recover(&src, f, &out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), video);
+    }
+
+    fn png(seed: u8, chunks: usize) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut add = |ty: &[u8], data: &[u8]| {
+            v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let body = [ty, data].concat();
+            v.extend_from_slice(&body);
+            v.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+        };
+        add(b"IHDR", &[0, 0, 0, 9, 0, 0, 0, 9, 8, 2, 0, 0, 0]);
+        for k in 0..chunks {
+            add(b"IDAT", &pattern(900, seed + k as u8));
+        }
+        add(b"IEND", &[]);
+        v
+    }
+
+    /// A picture that was written around another file, both deleted since. `between`: the
+    /// other file's name and data.
+    fn around_a_deleted_file(between: &str, data: &[u8]) {
+        let mut disk = Cursor::new(vec![0u8; 40 << 20]);
+        let opts = fatfs::FormatVolumeOptions::new()
+            .fat_type(fatfs::FatType::Fat32)
+            .bytes_per_cluster(512);
+        fatfs::format_volume(&mut disk, opts).unwrap();
+        let write = |img: Vec<u8>, files: &[(&str, &[u8])], remove: &[&str]| {
+            let mut disk = Cursor::new(img);
+            {
+                let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new()).unwrap();
+                let root = fs.root_dir();
+                for (name, data) in files {
+                    root.create_file(name).unwrap().write_all(data).unwrap();
+                }
+                for name in remove {
+                    root.remove(name).unwrap();
+                }
+            }
+            let mut img = disk.into_inner();
+            // forget the next-free hint so new files fill the gaps first
+            let fsinfo = u16::from_le_bytes([img[48], img[49]]) as usize * 512;
+            img[fsinfo + 492..fsinfo + 496].copy_from_slice(&[0xFF; 4]);
+            img
+        };
+        let gap = pattern(2500, 2);
+        let img = write(
+            disk.into_inner(),
+            &[("gap.bin", &gap), (between, data)],
+            &["gap.bin"],
+        );
+        let pic = png(40, 9);
+        let img = write(img, &[("pic.png", &pic)], &[]);
+        let live = open(&MemSource(img.clone())).unwrap().scan(true).unwrap();
+        let split = live.iter().find(|f| f.path == "pic.png").unwrap();
+        assert!(matches!(&split.extents, Extents::Runs(r) if r.len() == 2));
+        let src = MemSource(write(img, &[], &["pic.png", between]));
+        let files = open(&src).unwrap().scan(false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, want) in [("pic.png", &pic[..]), (between, data)] {
+            let f = files.iter().find(|f| f.path == name).unwrap();
+            assert_eq!(f.status, Status::Good, "{name}");
+            let out = dir.path().join("x");
+            crate::fs::recover(&src, f, &out).unwrap();
+            assert!(
+                std::fs::read(&out).unwrap() == want,
+                "{name}: {:?}",
+                f.extents
+            );
+        }
+    }
+
+    #[test]
+    fn fragmented_around_a_deleted_picture() {
+        around_a_deleted_file("other.png", &png(1, 5));
+    }
+
+    /// Nothing says how far the other file reaches: found by the picture's checksums.
+    #[test]
+    fn fragmented_around_an_unknown_deleted_file() {
+        around_a_deleted_file("other.bin", &pattern(4000, 9));
     }
 
     #[test]

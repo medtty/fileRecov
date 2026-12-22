@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    /// Can a quick scan read anything here (an NTFS/FAT/exFAT partition in scope)?
+    /// Can a quick scan read anything here (an NTFS/FAT/exFAT/ext partition in scope)?
     pub(super) fn quick_ok(&self) -> bool {
         self.parts
             .iter()
@@ -188,7 +188,7 @@ impl App {
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if off {
                 resp.on_hover_text(
-                    "Quick scan reads NTFS, FAT and exFAT. Use Deep scan for this drive.",
+                    "Quick scan reads NTFS, FAT, exFAT and ext2/3/4. Use Deep scan for this drive.",
                 );
             }
         }
@@ -231,7 +231,7 @@ impl App {
                 ui.add_space(S2);
                 widgets::section(ui, "Options");
                 widgets::check(ui, &mut self.cfg.free_only, "Only free space (skip files that still exist)").on_hover_text(
-                    "Reads the FAT or exFAT bitmap to skip clusters used by existing files: faster, and only deleted data is found. Other filesystems are searched whole.",
+                    "Reads the allocation map of FAT, exFAT and ext volumes to skip clusters used by existing files: faster, and only deleted data is found. Other filesystems are searched whole.",
                 );
                 widgets::check(ui, &mut self.cfg.skip_found, "Skip past found files");
                 ui.horizontal(|ui| {
@@ -346,7 +346,7 @@ impl App {
             } else if busy {
                 "A job is running."
             } else if self.mode == Mode::Quick {
-                "Quick scan reads NTFS, FAT and exFAT; use Deep scan here."
+                "Quick scan reads NTFS, FAT, exFAT and ext2/3/4; use Deep scan here."
             } else if self.mode == Mode::Deep {
                 "Pick at least one file type."
             } else {

@@ -20,6 +20,7 @@ pub(crate) struct FileView {
     /// Absolute offset on the source (None = sparse hole, reads as zeros) and length.
     parts: Vec<(Option<u64>, u64)>,
     resident: Option<Vec<u8>>,
+    packed: Option<rfs::packed::Packed>,
     size: u64,
 }
 
@@ -30,6 +31,7 @@ impl FileView {
             (parts, f.size)
         };
         let mut resident = None;
+        let mut packed = None;
         let (parts, size) = match (&row.loc, &row.copy) {
             (_, Some(f)) => carved(f),
             (Loc::Carved(f), None) => carved(f),
@@ -38,6 +40,10 @@ impl FileView {
                     rfs::Extents::None => Vec::new(),
                     rfs::Extents::Resident(d) => {
                         resident = Some(d.clone());
+                        Vec::new()
+                    }
+                    rfs::Extents::Packed(p) => {
+                        packed = Some(p.moved(*start));
                         Vec::new()
                     }
                     rfs::Extents::Runs(runs) => runs
@@ -52,6 +58,7 @@ impl FileView {
             src,
             parts,
             resident,
+            packed,
             size,
         }
     }
@@ -72,6 +79,10 @@ impl Source for FileView {
             let n = want.min(d.len() - s);
             buf[..n].copy_from_slice(&d[s..s + n]);
             buf[n..].fill(0);
+            return Ok(want);
+        }
+        if let Some(p) = &self.packed {
+            p.read_at(&*self.src, off, buf);
             return Ok(want);
         }
         buf.fill(0);

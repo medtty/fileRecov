@@ -200,7 +200,8 @@ impl Row {
         match &self.loc {
             Loc::Carved(f) => Some(f.offset),
             Loc::File { start, file, .. } => match &file.extents {
-                frecov::fs::Extents::Runs(r) => r.iter().find_map(|x| x.off).map(|o| start + o),
+                rfs::Extents::Packed(p) => p.runs.iter().find_map(|x| x.off).map(|o| start + o),
+                rfs::Extents::Runs(r) => r.iter().find_map(|x| x.off).map(|o| start + o),
                 _ => None,
             },
         }
@@ -225,10 +226,10 @@ impl Row {
     }
 
     fn file(p: &Partition, file: FoundFile) -> Row {
-        let id = if p.fs == FsKind::Ntfs {
-            format!("MFT #{}", file.id)
-        } else {
-            format!("cluster {}", file.id)
+        let id = match p.fs {
+            FsKind::Ntfs => format!("MFT #{}", file.id),
+            FsKind::Ext => format!("inode {}", file.id),
+            _ => format!("cluster {}", file.id),
         };
         Row {
             name: file.path.clone(),

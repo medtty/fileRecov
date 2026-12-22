@@ -379,3 +379,68 @@ fn read_ahead_and_min_size_across_chunks() {
     // nothing in this disk is as big as 1 MiB
     assert!(run(true, 512, 1 << 20).is_empty());
 }
+
+/// Stopping a scan at any chunk and going on from its checkpoint (also after a trip
+/// through a file) finds exactly what one scan finds, in the same order.
+#[test]
+fn stopped_scan_goes_on() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut disk = vec![0u8; 21 << 20];
+    let files = [jpeg(), png(), gif(), docx(), pdf(), wav(), mp4(), sqlite()];
+    let mut at = 512;
+    for k in 0.. {
+        let f = &files[k % files.len()];
+        if at + f.len() > disk.len() {
+            break;
+        }
+        disk[at..at + f.len()].copy_from_slice(f);
+        at = (at + f.len()).next_multiple_of(512) + 300 * 1024;
+    }
+    // one file across the edge of the first chunk
+    let long = [jpeg(), vec![0; 100]].concat();
+    disk[(4 << 20) - 1024..][..long.len()].copy_from_slice(&long);
+    let src = MemSource(disk);
+    let whole = {
+        let mut v = Vec::new();
+        let take = |f: &Found| {
+            v.push(f.clone());
+            Ok(())
+        };
+        carve::scan(&src, &Opts::default(), take, |_| {}).unwrap();
+        v
+    };
+    assert!(whole.len() > 40);
+    let mut state = carve::Checkpoint::default().to_text();
+    let mut got = Vec::new();
+    let mut runs = 0;
+    loop {
+        runs += 1;
+        let cp = Arc::new(Mutex::new(carve::Checkpoint::from_text(&state).unwrap()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let opts = Opts {
+            stop: Some(stop.clone()),
+            checkpoint: Some(cp.clone()),
+            ..Default::default()
+        };
+        let take = |f: &Found| {
+            got.push(f.clone());
+            Ok(())
+        };
+        let n = carve::scan(&src, &opts, take, |_| stop.store(true, Ordering::Relaxed)).unwrap();
+        assert_eq!(n, got.len() as u64);
+        let cp = cp.lock().unwrap();
+        if cp.pos >= src.0.len() as u64 {
+            break;
+        }
+        assert!(!cp.done);
+        state = cp.to_text();
+    }
+    assert!(runs >= 5, "{runs}");
+    let key = |v: &[Found]| -> Vec<_> {
+        v.iter()
+            .map(|f| (f.offset, f.size, f.ext, f.more.clone()))
+            .collect()
+    };
+    assert_eq!(key(&got), key(&whole));
+}

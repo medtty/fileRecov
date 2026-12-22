@@ -416,6 +416,14 @@ impl<'a> ExFat<'a> {
                 }
             }
         }
+        let space = super::relayout::Space {
+            src: self.src,
+            base: self.data_area().0,
+            cluster: self.g.cs,
+            end: self.g.clusters + 2,
+            used: &|c| self.used(c),
+        };
+        super::relayout::fix(&space, &mut out);
         Ok(out)
     }
 
