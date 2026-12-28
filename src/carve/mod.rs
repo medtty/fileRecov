@@ -13,6 +13,7 @@ mod checkpoint;
 mod crcfrag;
 mod jpegfrag;
 mod mp4pair;
+pub mod naming;
 pub mod sigs;
 
 pub use checkpoint::Checkpoint;

@@ -66,7 +66,7 @@ def make(kind, out):
             with open(path, "wb") as f:
                 f.write(content(name, size))
         subprocess.run(
-            ["mke2fs", "-q", "-t", kind, "-b", str(BS), "-N", "128", "-J", "size=1", "-d", root]
+            ["mke2fs", "-q", "-t", kind, "-b", str(BS), "-g", "2048", "-N", "128", "-J", "size=1", "-d", root]
             + [img, "4M"],
             check=True,
         )

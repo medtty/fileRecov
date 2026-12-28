@@ -12,10 +12,7 @@ impl App {
             .filter_map(|r| r.copy.as_ref().map(|c| c.offset))
             .collect();
         for r in &mut self.rows {
-            if !matches!(
-                r.status,
-                RowStatus::Fs(Status::Overwritten | Status::Partial)
-            ) {
+            if !r.status.lost() {
                 continue;
             }
             let key = (norm_ext(&r.ext), r.size);
@@ -53,12 +50,7 @@ impl App {
         let mut types: Vec<String> = self
             .rows
             .iter()
-            .filter(|r| {
-                matches!(
-                    r.status,
-                    RowStatus::Fs(Status::Overwritten | Status::Partial)
-                )
-            })
+            .filter(|r| r.status.lost())
             .map(|r| norm_ext(&r.ext))
             .filter(|t| carve::validate_types(std::slice::from_ref(t)).is_ok())
             .collect();
@@ -79,10 +71,10 @@ impl App {
         let parts = self.parts.clone();
         let (start, end) = range_of(&*src, &parts, self.part_sel);
         let opts = self.deep_opts(start, end, types);
-        let free = self.cfg.free_only;
+        let (free, names) = (self.cfg.free_only, self.cfg.content_names);
         self.copy_hunt = true;
         self.start_job(JobKind::Deep, "Find lost copies", move |o, stop| {
-            deep_scan(&*src, &parts, opts, free, o, stop)
+            deep_scan(&*src, &parts, opts, free, names, o, stop)
         });
     }
 
@@ -146,7 +138,10 @@ impl App {
         }
         let (_, src) = self.loaded.as_ref()?;
         if !has_thumb(&self.rows[i].ext)
-            || matches!(self.rows[i].status, RowStatus::Fs(Status::Overwritten))
+            || matches!(
+                self.rows[i].status,
+                RowStatus::Fs(Status::Overwritten | Status::Erased)
+            )
         {
             self.thumbs.insert(i, ThumbState::Missing);
             return None;
@@ -284,9 +279,21 @@ impl App {
                     include_live: self.cfg.include_live,
                     recycle_names: self.cfg.recycle_names,
                     shadow_of: frecov::device::shadow_volume_letter(&spec),
+                    check_erased: frecov::device::may_be_erased(&spec),
                 };
                 self.start_job(JobKind::Quick, "Quick scan", move |o, stop| {
                     quick_scan(&*src, &parts, sel, &q, o, stop)
+                });
+            }
+            Mode::Lost => {
+                let q = QuickOpts {
+                    include_live: true,
+                    recycle_names: self.cfg.recycle_names,
+                    shadow_of: None,
+                    check_erased: frecov::device::may_be_erased(&spec),
+                };
+                self.start_job(JobKind::Quick, "Lost partition scan", move |o, stop| {
+                    lost_scan(&*src, &parts, sel, &q, o, stop)
                 });
             }
             Mode::Deep => {
@@ -302,7 +309,7 @@ impl App {
                 };
                 let mut opts = self.deep_opts(start, end, types);
                 opts.checkpoint = Some(Arc::default());
-                let free = self.cfg.free_only;
+                let (free, names) = (self.cfg.free_only, self.cfg.content_names);
                 self.paused = Some(Paused {
                     spec,
                     len: src.len(),
@@ -310,7 +317,7 @@ impl App {
                     opts: opts.clone(),
                 });
                 self.start_job(JobKind::Deep, "Deep scan", move |o, stop| {
-                    deep_scan(&*src, &parts, opts, free, o, stop)
+                    deep_scan(&*src, &parts, opts, free, names, o, stop)
                 });
             }
             Mode::Image => {
@@ -339,11 +346,11 @@ impl App {
         let (Some(p), Some((_, src))) = (&self.paused, self.loaded.clone()) else {
             return;
         };
-        let (opts, free) = (p.opts.clone(), p.free_only);
+        let (opts, free, names) = (p.opts.clone(), p.free_only, self.cfg.content_names);
         let parts = self.parts.clone();
         self.view = View::Results;
         self.start_job(JobKind::Deep, "Deep scan", move |o, stop| {
-            deep_scan(&*src, &parts, opts, free, o, stop)
+            deep_scan(&*src, &parts, opts, free, names, o, stop)
         });
         if let Some(m) = &mut self.map {
             for off in self.rows.iter().filter_map(|r| r.first_offset()) {
@@ -444,6 +451,32 @@ mod tests {
 
     fn offsets(app: &App) -> Vec<Option<u64>> {
         app.rows.iter().map(|r| r.first_offset()).collect()
+    }
+
+    #[test]
+    fn lost_partition_is_listed() {
+        let z = include_bytes!("../../../../tests/fixtures/ext4.img.z");
+        let volume = miniz_oxide::inflate::decompress_to_vec_zlib(z).unwrap();
+        let mut disk = vec![0u8; 3 << 20];
+        disk.extend_from_slice(&volume);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.bin");
+        std::fs::write(&path, &disk).unwrap();
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = App::new(&ctx);
+        app.cfg = Settings::default();
+        let spec = path.to_str().unwrap().to_string();
+        let src = Arc::new(DiskSource::open(&spec).unwrap());
+        app.loaded = Some((spec, src));
+        app.mode = Mode::Lost;
+        app.start_scan();
+        wait(&mut app);
+        let row = app.rows.iter().find(|r| r.name == "Docs/report.txt");
+        let row = row.expect("not listed");
+        assert!(row.status == RowStatus::Fs(Status::Good));
+        assert!(row.first_offset().unwrap() > 3 << 20);
     }
 
     #[test]

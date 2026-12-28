@@ -246,6 +246,16 @@ impl Ext<'_> {
         self.bs
     }
 
+    /// Bytes from the start of the volume to its last block.
+    pub(super) fn size(&self) -> u64 {
+        self.blocks * self.bs
+    }
+
+    /// Is there a root folder? (A copy of a superblock elsewhere on a disk has none.)
+    pub(super) fn has_root(&self) -> bool {
+        self.inode(ROOT).is_some_and(|i| i.is(FOLDER))
+    }
+
     pub fn inode_count(&self) -> u64 {
         self.inodes as u64
     }

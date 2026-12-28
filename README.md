@@ -34,7 +34,8 @@ save recovered files anywhere on it.
 | | |
 |---|---|
 | **Quick scan** | Reads the filesystem's own records (NTFS MFT, FAT and exFAT directories, the ext4 journal), so deleted files come back with their names, folders and dates. Takes seconds. Files from an emptied Recycle Bin get their original names back. |
-| **Deep scan** | Searches the raw disk for file signatures. Works after a format or when the filesystem is gone. Each format is parsed to find where the file really ends. Photos, camera videos and ZIP/Office files stored in pieces are put back together. A stopped scan can go on later. |
+| **Lost partition scan** | For a formatted drive or a deleted partition. Searches the whole disk for what the old filesystem left behind (NTFS file records, FAT and exFAT folders, spare boot sectors and superblocks) and lists its files with names and folders. |
+| **Deep scan** | Searches the raw disk for file signatures. Works when nothing is left of the filesystem. Photos are named by date and camera, documents by title, songs by artist, where the file says so. Each format is parsed to find where the file really ends. Photos, camera videos and ZIP/Office files stored in pieces are put back together. A stopped scan can go on later. |
 | **Preview before recovering** | Click a file to see it, read straight from the drive: photos (also HEIC and camera RAW), a frame of a video, page 1 of a PDF, the text of Word, Excel, PowerPoint and text files. Browse everything as a grid of thumbnails. |
 | **Disk image** | Copies a failing drive to an image file first: the good areas, then retries of the bad ones, with a mapfile, like GNU ddrescue. Scans then read the copy. |
 | **Check and repair** | Checks recovered JPEG, PNG, PDF, ZIP and Office files and writes repaired copies of damaged ones. |
@@ -55,9 +56,9 @@ physical disks need them; the app has a **Restart as admin** button.
 ## Using the app
 
 1. **Pick the drive** at the top, or an image file.
-2. **Say what happened.** Deleted files get a quick scan. A formatted drive, or files the
-   quick scan can't find, get a deep scan. A drive that clicks, disconnects or reads
-   slowly gets imaged first.
+2. **Say what happened.** Deleted files get a quick scan. A formatted drive or a missing
+   partition gets a lost partition scan. Files neither finds get a deep scan. A drive that
+   clicks, disconnects or reads slowly gets imaged first.
 3. **Choose where to save**, on another drive.
 4. **Start.** Results arrive as they are found. Click one to preview it, tick what you
    want and press **Recover**.
@@ -82,7 +83,8 @@ Each result has a status:
 | `good` | None of the file's space has been reused. It should come back intact. |
 | `partial · N% intact` | Some of its space now belongs to other files. Those parts are saved as zeros, never as another file's data. |
 | `overwritten` | All of its space was reused. See [Overwritten files](#overwritten-files). |
-| `carved` | Found by a deep scan. File contents don't hold names, so these are named by position on the disk. |
+| `erased` | Its place on the disk holds only zeros. See [SSDs](#ssds). |
+| `carved` | Found by a deep scan. The old name is lost: it is named by what is in the file (`2024-07-14_18-32-05_Canon EOS R6_00012a4000.jpg`), or only by its position on the disk. |
 | `copy found` | An overwritten file for which **Find lost copies** found an intact copy. |
 
 <p align="center">
@@ -92,6 +94,15 @@ Each result has a status:
 The gear button opens the settings, one page per topic: general, scanning, recovery, disk
 image, preview, activity log and advanced (read-ahead, thumbnail threads, when to give up
 on unreadable stretches).
+
+## SSDs
+
+When a file on an SSD is deleted, Windows usually tells the drive so (TRIM), and the drive
+soon returns zeros in its place. Formatting does the same for the whole partition. No
+software can bring that data back. frecov says so when you open such a drive, and marks
+files that read as zeros `erased`, so you don't recover empty files. What can still help is
+a shadow copy, the Windows thumbnail cache, or a backup. Memory cards, USB sticks and hard
+disks mostly don't do this.
 
 ## Overwritten files
 
@@ -164,6 +175,7 @@ versions are written next to it:
 frecov drives                                  # list disks and volumes
 frecov info E:                                 # partitions and filesystems
 frecov undelete E: -o F:\rescue\undeleted      # quick scan
+frecov undelete disk1 --lost -o F:\rescue\lost # after a format or a deleted partition
 frecov carve E: -o F:\rescue\carved -t jpg,pdf # deep scan, only some types
 frecov image disk1 F:\rescue\card.img          # image a failing drive
 frecov repair F:\rescue                        # check and repair recovered files
@@ -189,6 +201,9 @@ frecov carve F:\rescue\card.img -o F:\rescue\carved
 over 32 GB, most cameras), ext3 and ext4 (Linux). ext2 is read too, but has no journal,
 so little is found there.
 
+**Lost partition scan:** the same filesystems. ext2/3/4 only while its first folder and one
+superblock survive, so not after a format.
+
 **Deep scan:**
 
 | Family | Extensions |
@@ -210,6 +225,13 @@ so little is found there.
   wrong, it tries skipping over files that are still there, then over other deleted
   files, then (JPEG, PNG, ZIP/Office) searches the free clusters nearby. For other types
   nothing tells whether the guess is right.
+- After a format, a lost partition scan finds what the new filesystem has not written over.
+  Without the old file table, a FAT or exFAT folder that was stored in pieces comes back
+  only in part, and so does a file in pieces. exFAT folders don't say where they are, so
+  they can only be read if the drive was formatted with the same cluster size again, or a
+  copy of the old boot sector is left. The folder names above a found folder may be lost
+  (`$Orphan/folder_…`). Tested on volumes the tests build, not yet on a real formatted
+  drive.
 - On ext4, deleting a file erases where it was. The names and places come from old copies
   in the journal, which newer changes overwrite, so only recent deletes come back with
   their names. Stop using the drive at once; for the rest there is the deep scan. Tested
@@ -234,7 +256,7 @@ cargo test
 The programs end up in `target\release\`. The library and the command-line tool also
 build on Linux: `cargo build --release --no-default-features`.
 
-The tests build their own disks: NTFS volumes byte by byte, FAT12/16/32 images with
+The tests build their own disks: NTFS volumes byte by byte, formatted and deleted ones, FAT12/16/32 images with
 deleted and fragmented files, exFAT volumes, ext3 and ext4 volumes with wiped inodes
 (`tests/fixtures/make_ext.py`), a fake disk holding every deep-scan type, a
 drive with bad sectors and one that disconnects, and intact, cut-short and corrupted

@@ -238,15 +238,7 @@ impl App {
 
     /// Deleted entries whose data is (partly) reused and that have no copy yet.
     fn lost_count(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.status,
-                    RowStatus::Fs(Status::Overwritten | Status::Partial)
-                )
-            })
-            .count()
+        self.rows.iter().filter(|r| r.status.lost()).count()
     }
 
     /// Save settings once a change settles (not mid-drag), and apply the UI scale then.
@@ -455,14 +447,20 @@ impl App {
                             if parts.iter().any(|p| p.fs == FsKind::Iso9660) {
                                 self.log(Level::Warn, "This looks like a live/installer image (ISO9660): use Deep scan.");
                             }
+                            if frecov::device::erases_deleted(&spec) {
+                                self.log(
+                                    Level::Warn,
+                                    format!("{spec}: {}.", frecov::device::ERASES_NOTE),
+                                );
+                            }
                             self.part_sel = None;
                             if self.mode == Mode::Quick
                                 && !parts.iter().any(|p| p.fs.undelete_supported())
                             {
-                                self.mode = Mode::Deep;
+                                self.mode = Mode::Lost;
                                 self.log(
                                     Level::Info,
-                                    "No NTFS, FAT, exFAT or ext filesystem here: Deep scan selected.",
+                                    "No NTFS, FAT, exFAT or ext filesystem here: Lost partition scan selected. If it finds nothing, use Deep scan.",
                                 );
                             }
                             self.parts = parts;
@@ -913,7 +911,10 @@ fn status_matches(f: StatusFilter, r: &Row) -> bool {
         StatusFilter::Partial => r.status.badge() == widgets::Badge::Partial,
         StatusFilter::Lost => matches!(
             r.status.badge(),
-            widgets::Badge::Overwritten | widgets::Badge::Empty | widgets::Badge::Unsupported
+            widgets::Badge::Overwritten
+                | widgets::Badge::Erased
+                | widgets::Badge::Empty
+                | widgets::Badge::Unsupported
         ),
         StatusFilter::Carved => r.status.badge() == widgets::Badge::Carved,
     }

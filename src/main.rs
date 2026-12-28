@@ -3,9 +3,9 @@ use clap::{Parser, Subcommand};
 use frecov::device::{DiskSource, Source, SubSource};
 use frecov::partition::{self, FsKind};
 use frecov::util::{
-    csv_line, extension_of, fmt_unix, human, parse_size, safe_join, unique, Progress,
+    csv_line, extension_of, fmt_unix, human, parse_size, safe_join, set_mtime, unique, Progress,
 };
-use frecov::{carve, fs, image, safety};
+use frecov::{carve, device, fs, image, safety};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -109,6 +109,10 @@ enum Cmd {
         /// photos joined with the middle of another photo)
         #[arg(long, conflicts_with = "whole_only")]
         decode_all: bool,
+        /// Name files by their place on the disk only, not by the date, title or artist
+        /// found in them
+        #[arg(long)]
+        plain_names: bool,
         /// Go on with a scan into the same folder that was stopped or interrupted (give the
         /// same options again)
         #[arg(long, requires = "output")]
@@ -132,8 +136,12 @@ enum Cmd {
         /// Skip files smaller than this (e.g. 10K)
         #[arg(long)]
         min_size: Option<String>,
-        /// Also list/recover files that are not deleted
+        /// Search the whole disk for what is left of filesystems that were formatted over or
+        /// whose partition was deleted, and list the files that were on them (slow)
         #[arg(long)]
+        lost: bool,
+        /// Also list/recover files that are not deleted
+        #[arg(long, conflicts_with = "lost")]
         include_live: bool,
         /// Also recover files whose clusters are now used by other files (usually garbage)
         #[arg(long)]
@@ -187,6 +195,7 @@ fn run(cli: Cli) -> Result<()> {
             free_only,
             whole_only,
             decode_all,
+            plain_names,
             resume,
         } => cmd_carve(
             &source,
@@ -199,6 +208,7 @@ fn run(cli: Cli) -> Result<()> {
             no_skip,
             free_only,
             (!whole_only, decode_all),
+            plain_names,
             resume,
         ),
         Cmd::Undelete {
@@ -208,6 +218,7 @@ fn run(cli: Cli) -> Result<()> {
             ext,
             name,
             min_size,
+            lost,
             include_live,
             include_overwritten,
         } => {
@@ -228,6 +239,7 @@ fn run(cli: Cli) -> Result<()> {
                 output,
                 partition,
                 &filter,
+                lost,
                 include_live,
                 include_overwritten,
             )
@@ -260,9 +272,16 @@ fn print_partitions(parts: &[partition::Partition]) {
     }
 }
 
+fn warn_erasing(source: &str) {
+    if device::erases_deleted(source) {
+        eprintln!("warning: {}.", device::ERASES_NOTE);
+    }
+}
+
 fn info(source: &str) -> Result<()> {
     let d = DiskSource::open(source)?;
     println!("{}  {}", d.path(), human(d.len()));
+    warn_erasing(source);
     let parts = partition::scan(&d);
     if parts.is_empty() {
         println!("  no partition table or known filesystem found (`carve` still works)");
@@ -333,7 +352,12 @@ fn drives() -> Result<()> {
             ),
             Err(_) => ("?".into(), "(admin needed)".into()),
         };
-        println!("  {l}:  {size:>10}  {fs:<14} on {disk}");
+        let trim = if device::erases_deleted(&format!("{l}:")) {
+            "  (SSD: erases deleted files)"
+        } else {
+            ""
+        };
+        println!("  {l}:  {size:>10}  {fs:<14} on {disk}{trim}");
     }
     Ok(())
 }
@@ -398,6 +422,7 @@ fn cmd_carve(
     no_skip: bool,
     free_only: bool,
     (fragments, decode_all): (bool, bool),
+    plain_names: bool,
     resume: bool,
 ) -> Result<()> {
     let types: Vec<String> = types
@@ -406,6 +431,7 @@ fn cmd_carve(
         .collect();
     carve::validate_types(&types)?;
     let d = DiskSource::open(source)?;
+    warn_erasing(source);
     let (mut lo, mut hi) = (0, d.len());
     if let Some(n) = part {
         let parts = partition::scan(&d);
@@ -486,9 +512,15 @@ fn cmd_carve(
             e.1 += f.size;
             match (&output, log_cell.borrow_mut().as_mut()) {
                 (Some(o), Some(log)) => {
-                    let rel = format!("{}/{:012x}.{}", f.ext, f.offset, f.ext);
-                    carve::extract(&d, f, &o.join(&rel))
-                        .with_context(|| format!("writing {rel}"))?;
+                    let about = match plain_names {
+                        true => None,
+                        false => carve::naming::about(&d, f),
+                    };
+                    let name = carve::naming::file_name(f, about.as_ref());
+                    let rel = format!("{}/{name}", f.ext);
+                    let dest = o.join(&rel);
+                    carve::extract(&d, f, &dest).with_context(|| format!("writing {rel}"))?;
+                    set_mtime(&dest, about.and_then(|a| a.mtime()));
                     log.add(&csv_line(&[
                         &format!("0x{:X}", f.offset),
                         &f.size.to_string(),
@@ -678,22 +710,27 @@ fn cmd_undelete(
     output: Option<PathBuf>,
     part: Option<usize>,
     filter: &Filter,
+    lost: bool,
     include_live: bool,
     include_overwritten: bool,
 ) -> Result<()> {
     let d = DiskSource::open(source)?;
+    warn_erasing(source);
     // a shadow copy: list what is gone from the live volume, deleted or not
     let shadow_of = frecov::device::shadow_volume_letter(source);
     let parts = partition::scan(&d);
+    if let Some(n) = part.filter(|n| !parts.iter().any(|p| p.index == *n)) {
+        bail!("no partition {n} (see `frecov info`)");
+    }
     let targets: Vec<&partition::Partition> = match part {
         Some(n) => parts.iter().filter(|p| p.index == n).collect(),
         None => parts.iter().filter(|p| p.fs.undelete_supported()).collect(),
     };
-    if targets.is_empty() {
+    if targets.is_empty() && !lost {
         if !parts.is_empty() {
             print_partitions(&parts);
         }
-        bail!("no NTFS, FAT, exFAT or ext filesystem found here. Use `frecov carve` to search by file content instead.");
+        bail!("no NTFS, FAT, exFAT or ext filesystem found here. Use `frecov undelete --lost` to look for what is left of one, or `frecov carve` to search by file content.");
     }
     if let Some(o) = &output {
         prepare_output(source, o)?;
@@ -720,8 +757,13 @@ fn cmd_undelete(
         None => None,
     };
 
+    let volumes = if lost {
+        find_lost(&d, &parts, part)?
+    } else {
+        targets.into_iter().map(|p| (p.clone(), None)).collect()
+    };
     let (mut listed, mut written, mut skipped) = (0u64, 0u64, 0u64);
-    for p in targets {
+    for (p, lost_files) in volumes {
         if !p.fs.undelete_supported() {
             bail!(
                 "partition {} is {}; undelete supports NTFS, FAT12/16/32, exFAT and ext2/3/4 (use `carve`)",
@@ -731,8 +773,9 @@ fn cmd_undelete(
         }
         let sub = SubSource::new(&d, p.start, p.len);
         eprintln!("partition {} ({}, {})", p.index, p.fs.name(), human(p.len));
-        let mut files = match p.fs {
-            FsKind::Ntfs => {
+        let mut files = match (lost_files, p.fs) {
+            (Some(files), _) => files,
+            (_, FsKind::Ntfs) => {
                 let n = fs::ntfs::open(&sub)?;
                 let mut prog = Progress::new("reading MFT", n.record_count(), false);
                 let r = n.scan(shadow_of.is_some() || include_live, |i, _| {
@@ -742,7 +785,7 @@ fn cmd_undelete(
                 prog.finish(n.record_count(), "records");
                 r
             }
-            FsKind::Ext => {
+            (_, FsKind::Ext) => {
                 let e = fs::ext::open(&sub)?;
                 let mut prog = Progress::new("reading inodes", e.inode_count(), false);
                 let r = e.scan(include_live, |i, _| {
@@ -752,7 +795,9 @@ fn cmd_undelete(
                 prog.finish(e.inode_count(), "inodes");
                 r
             }
-            FsKind::ExFat => fs::exfat::open(&sub)?.scan(shadow_of.is_some() || include_live)?,
+            (_, FsKind::ExFat) => {
+                fs::exfat::open(&sub)?.scan(shadow_of.is_some() || include_live)?
+            }
             _ => fs::fat::open(&sub)?.scan(shadow_of.is_some() || include_live)?,
         };
         if let Some(l) = shadow_of {
@@ -763,6 +808,9 @@ fn cmd_undelete(
             eprintln!("{named} file(s) from the Recycle Bin got their original names back");
         }
         files.retain(|f| filter.keep(f));
+        if device::may_be_erased(source) {
+            fs::mark_erased(&sub, &mut files, &mut |_, _| true);
+        }
         files.sort_by(|a, b| a.path.cmp(&b.path));
 
         let sub_dir = format!("p{}_{}", p.index, p.fs.name().to_ascii_lowercase());
@@ -828,12 +876,47 @@ fn cmd_undelete(
     }
     match &output {
         Some(o) => println!(
-            "\n{listed} files found, {written} recovered to {}, {skipped} skipped (overwritten/no data). See undelete_report.csv.",
+            "\n{listed} files found, {written} recovered to {}, {skipped} skipped (overwritten, erased or no data). See undelete_report.csv.",
             o.display()
         ),
         None => println!("\n{listed} files found. Add -o <folder on another drive> to recover them."),
     }
     Ok(())
+}
+
+type Volume = (partition::Partition, Option<Vec<fs::FoundFile>>);
+
+/// Search the disk (or one partition of it) for filesystems that are no longer there.
+fn find_lost(
+    d: &DiskSource,
+    parts: &[partition::Partition],
+    part: Option<usize>,
+) -> Result<Vec<Volume>> {
+    let range = match part.and_then(|n| parts.iter().find(|p| p.index == n)) {
+        Some(p) => (p.start, p.start + p.len),
+        None => (0, d.len()),
+    };
+    let in_use = fs::lost::InUse::read(d, parts);
+    let mut prog = Progress::new("searching", range.1 - range.0, true);
+    let found = fs::lost::find(d, parts, &in_use, range, &mut |p| {
+        prog.update(p.done, &format!("traces {}", p.traces));
+        true
+    })?;
+    prog.finish(range.1 - range.0, "");
+    if found.is_empty() {
+        println!("Nothing is left of an earlier filesystem here. `frecov carve` finds files by their content.");
+        return Ok(Vec::new());
+    }
+    let list: Vec<partition::Partition> = found.iter().map(|l| l.part.clone()).collect();
+    print_partitions(&list);
+    let mut out = Vec::new();
+    for l in found {
+        match l.files(d, &in_use, &mut |_, _| true) {
+            Ok(files) => out.push((l.part, Some(files))),
+            Err(e) => eprintln!("volume {} could not be read: {e:#}", l.part.index),
+        }
+    }
+    Ok(out)
 }
 
 /// For an overwritten photo, write the camera preview that survived in its old place

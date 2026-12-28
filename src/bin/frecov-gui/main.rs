@@ -17,7 +17,7 @@ mod winpreview;
 
 use eframe::egui::{self, vec2, Color32, RichText};
 use egui_phosphor::regular as ic;
-use frecov::carve::{self, Found, Stats, SIGS};
+use frecov::carve::{self, naming::About, Found, Stats, SIGS};
 use frecov::device::{read_tolerant, DiskSource, Source, SubSource};
 use frecov::fs::{self as rfs, FoundFile, Status};
 use frecov::partition::{self, FsKind, Partition};
@@ -84,6 +84,8 @@ struct DriveEntry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Quick,
+    /// Files of filesystems that were formatted over or deleted.
+    Lost,
     Deep,
     Image,
 }
@@ -126,6 +128,11 @@ enum RowStatus {
 }
 
 impl RowStatus {
+    /// Its own place on the disk no longer holds all of it.
+    fn lost(self) -> bool {
+        use Status::{Erased, Overwritten, Partial};
+        matches!(self, RowStatus::Fs(Overwritten | Partial | Erased))
+    }
     fn label(self) -> String {
         match self {
             RowStatus::Fs(s) => s.label(),
@@ -142,6 +149,7 @@ impl RowStatus {
             RowStatus::Carved => Badge::Carved,
             RowStatus::Copy => Badge::CopyFound,
             RowStatus::Fs(Status::Overwritten) => Badge::Overwritten,
+            RowStatus::Fs(Status::Erased) => Badge::Erased,
             RowStatus::Fs(Status::Live) => Badge::Exists,
             RowStatus::Fs(Status::NoData) => Badge::Empty,
             RowStatus::Fs(Status::Unsupported(_)) => Badge::Unsupported,
@@ -172,6 +180,8 @@ struct Row {
     size: u64,
     status: RowStatus,
     when: String,
+    /// For a carved file: the date in it, if exact enough to set.
+    mtime: Option<i64>,
     place: String,
     selected: bool,
     /// For partly reused files: share of the bytes still intact (the rest is zero-filled).
@@ -207,13 +217,14 @@ impl Row {
         }
     }
 
-    fn carved(f: Found) -> Row {
+    fn carved(f: Found, about: Option<&About>) -> Row {
         Row {
-            name: format!("{:012x}.{}", f.offset, f.ext),
+            name: carve::naming::file_name(&f, about),
             ext: f.ext.to_string(),
             size: f.size,
             status: RowStatus::Carved,
-            when: String::new(),
+            when: about.and_then(|a| a.when).map(fmt_unix).unwrap_or_default(),
+            mtime: about.and_then(|a| a.mtime()),
             place: match f.more.len() {
                 0 => format!("offset 0x{:X}", f.offset),
                 n => format!("offset 0x{:X} + {n} more piece(s)", f.offset),
@@ -237,6 +248,7 @@ impl Row {
             size: file.size,
             status: RowStatus::Fs(file.status),
             when: file.mtime.map(fmt_unix).unwrap_or_default(),
+            mtime: None,
             place: format!("p{} {} · {id}", p.index, p.fs.name()),
             selected: false,
             intact: intact_pct(&file),

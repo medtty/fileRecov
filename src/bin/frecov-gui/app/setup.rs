@@ -16,6 +16,7 @@ impl App {
             && self.job.is_none()
             && match self.mode {
                 Mode::Quick => self.quick_ok(),
+                Mode::Lost => true,
                 Mode::Deep => self.types.iter().any(|t| t.2),
                 Mode::Image => ok,
             }
@@ -82,7 +83,7 @@ impl App {
             }
         }
         let quick_ok = self.quick_ok();
-        let rows: [(Mode, &str, &str, &str, &str, &str); 3] = [
+        let rows: [(Mode, &str, &str, &str, &str, &str); 4] = [
             (
                 Mode::Quick,
                 ic::LIGHTNING,
@@ -92,12 +93,20 @@ impl App {
                 "names + folders",
             ),
             (
+                Mode::Lost,
+                ic::HARD_DRIVE,
+                "The drive was formatted, needs formatting, or a partition is gone",
+                "Lost partition scan",
+                "minutes – hours",
+                "names + folders",
+            ),
+            (
                 Mode::Deep,
                 ic::SCAN,
-                "The drive was formatted, or Windows says it needs formatting",
+                "The other scans did not find them",
                 "Deep scan",
                 "minutes – hours",
-                "contents, no names",
+                "contents, new names",
             ),
             (
                 Mode::Image,
@@ -188,7 +197,7 @@ impl App {
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if off {
                 resp.on_hover_text(
-                    "Quick scan reads NTFS, FAT, exFAT and ext2/3/4. Use Deep scan for this drive.",
+                    "Quick scan reads NTFS, FAT, exFAT and ext2/3/4. Use one of the scans below for this drive.",
                 );
             }
         }
@@ -205,6 +214,13 @@ impl App {
         ui.add_enabled_ui(!busy, |ui| match self.mode {
             Mode::Quick => {
                 widgets::check(ui, &mut self.cfg.include_live, "Quick scan: also list files that were not deleted");
+            }
+            Mode::Lost => {
+                ui.label(
+                    RichText::new("Searches the whole drive for what earlier filesystems left behind: NTFS file records, FAT and exFAT folders, and the spare copies of boot sectors. Files saved after the drive was formatted may have replaced some of the old ones. To search one partition only, pick it at the top.")
+                        .font(sans(13.0))
+                        .color(TEXT2),
+                );
             }
             Mode::Deep => {
                 ui.horizontal(|ui| {
@@ -336,6 +352,7 @@ impl App {
         let can = self.can_start();
         let label = match self.mode {
             Mode::Quick => "Start quick scan",
+            Mode::Lost => "Start lost partition scan",
             Mode::Deep => "Start deep scan",
             Mode::Image => "Start imaging",
         };
@@ -346,7 +363,7 @@ impl App {
             } else if busy {
                 "A job is running."
             } else if self.mode == Mode::Quick {
-                "Quick scan reads NTFS, FAT, exFAT and ext2/3/4; use Deep scan here."
+                "Quick scan reads NTFS, FAT, exFAT and ext2/3/4; use another scan here."
             } else if self.mode == Mode::Deep {
                 "Pick at least one file type."
             } else {
@@ -361,6 +378,7 @@ impl App {
         ui.add_space(14.0);
         let help = match self.mode {
             Mode::Quick => "Takes a few seconds. Nothing is copied until you pick the files you want back.",
+            Mode::Lost => "Reads the drive once. The files are listed at the end; nothing is copied until you pick the ones you want back.",
             Mode::Deep => "Reads the drive looking for file signatures. Results stream in while it runs; you can stop at any time.",
             Mode::Image => "Reads every sector once, then goes back for the unreadable areas. You can stop and still keep what was read.",
         };

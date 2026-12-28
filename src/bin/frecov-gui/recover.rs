@@ -92,6 +92,7 @@ pub(crate) fn recover(
             (Loc::Carved(f), _) => {
                 let dest = unique(out.join("carved").join(f.ext).join(&r.name));
                 carve::extract(src, f, &dest)
+                    .inspect(|_| frecov::util::set_mtime(&dest, r.mtime))
                     .map(|b| (dest, b))
                     .map_err(|e| e.to_string())
             }
@@ -105,7 +106,11 @@ pub(crate) fn recover(
                 },
                 None,
             ) => {
-                if matches!(file.status, Status::NoData | Status::Unsupported(_)) {
+                let nothing = matches!(
+                    file.status,
+                    Status::NoData | Status::Erased | Status::Unsupported(_)
+                );
+                if nothing {
                     Err(format!("nothing recoverable ({})", file.status.label()))
                 } else if salvaging {
                     let sub = SubSource::new(src, *start, *len);

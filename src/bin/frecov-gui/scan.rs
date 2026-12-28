@@ -87,6 +87,82 @@ pub(crate) struct QuickOpts {
     pub recycle_names: bool,
     /// The source is a shadow copy of this volume: list what is gone from it now.
     pub shadow_of: Option<char>,
+    /// Look for files whose place holds only zeros.
+    pub check_erased: bool,
+}
+
+/// Search the disk (or one partition of it) for filesystems that were formatted over or
+/// whose partition is gone, and list their files.
+pub(crate) fn lost_scan(
+    src: &dyn Source,
+    parts: &[Partition],
+    sel: Option<usize>,
+    q: &QuickOpts,
+    o: &Out,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    use rfs::lost;
+    let range = range_of(src, parts, sel);
+    o.log(
+        Level::Info,
+        format!(
+            "Searching {} for MFT records, folders and boot sectors of earlier filesystems",
+            human(range.1 - range.0)
+        ),
+    );
+    let in_use = lost::InUse::read(src, parts);
+    let mut th = Throttle::new(100);
+    let found = lost::find(src, parts, &in_use, range, &mut |p| {
+        if th.ready() {
+            o.send(Msg::Progress {
+                phase: format!("Lost partition scan · {} traces found", p.traces),
+                done: p.done,
+                total: p.total,
+                bytes: true,
+            });
+        }
+        !stop.load(Ordering::Relaxed)
+    })
+    .map_err(|e| format!("{e:#}"))?;
+    if found.is_empty() {
+        o.log(
+            Level::Warn,
+            "Nothing is left of an earlier filesystem here. Deep scan finds files by their content.",
+        );
+    }
+    let mut total = 0;
+    for l in &found {
+        let p = &l.part;
+        o.log(
+            Level::Ok,
+            format!(
+                "Lost volume {}: {} at 0x{:X}, {} · {}",
+                p.index,
+                p.fs.name(),
+                p.start,
+                human(p.len),
+                p.kind
+            ),
+        );
+        let mut th = Throttle::new(100);
+        let files = l.files(src, &in_use, &mut |i, t| {
+            if th.ready() {
+                o.send(Msg::Progress {
+                    phase: format!("Lost volume {} ({}) · reading files", p.index, p.fs.name()),
+                    done: i,
+                    total: t,
+                    bytes: false,
+                });
+            }
+            !stop.load(Ordering::Relaxed)
+        });
+        match files {
+            Ok(files) => total += list_files(src, p, files, q, o, stop),
+            Err(_) if stop.load(Ordering::Relaxed) => return Err("cancelled".into()),
+            Err(e) => o.log(Level::Warn, format!("Lost volume {}: {e:#}", p.index)),
+        }
+    }
+    Ok(format!("{total} files found"))
 }
 
 pub(crate) fn quick_scan(
@@ -104,7 +180,7 @@ pub(crate) fn quick_scan(
     };
     if targets.is_empty() || targets.iter().all(|p| !p.fs.undelete_supported()) {
         return Err(
-            "No NTFS, FAT, exFAT or ext filesystem selected. Use Deep scan for this drive.".into(),
+            "No NTFS, FAT, exFAT or ext filesystem selected. Use Lost partition scan or Deep scan for this drive.".into(),
         );
     }
     let mut total = 0;
@@ -218,51 +294,11 @@ pub(crate) fn quick_scan(
                 f.scan(include_live).map_err(|e| format!("{e:#}"))?
             }
         };
-        let mut files = files;
-        if let Some(l) = q.shadow_of {
-            let n = rfs::keep_gone_from(&mut files, l);
-            o.log(
-                Level::Info,
-                format!(
-                    "Shadow copy of {l}: {n} file(s) in it are deleted or no longer on {l}: today"
-                ),
-            );
-        }
-        if q.recycle_names {
-            let n = rfs::recycle::restore_names(&sub, &mut files);
-            if n > 0 {
-                o.log(
-                    Level::Ok,
-                    format!("Recycle Bin: {n} file(s) got their original names and folders back"),
-                );
-            }
-        }
-        let mut by: BTreeMap<String, usize> = BTreeMap::new();
-        for f in &files {
-            *by.entry(f.status.label()).or_default() += 1;
-        }
-        let summary: Vec<String> = by.iter().map(|(k, v)| format!("{v} {k}")).collect();
         o.log(
-            Level::Ok,
-            format!(
-                "Partition {}: {} files in {:.1} s ({})",
-                p.index,
-                files.len(),
-                t0.elapsed().as_secs_f64(),
-                summary.join(", ")
-            ),
+            Level::Debug,
+            format!("read in {:.1} s", t0.elapsed().as_secs_f64()),
         );
-        for f in files.iter().take(500) {
-            o.log(
-                Level::Debug,
-                format!("  {} · {} · {}", f.status.label(), human(f.size), f.path),
-            );
-        }
-        total += files.len();
-        let rows: Vec<Row> = files.into_iter().map(|f| Row::file(p, f)).collect();
-        for chunk in rows.chunks(2000) {
-            o.send(Msg::Rows(chunk.to_vec()));
-        }
+        total += list_files(src, p, files, q, o, stop);
         o.send(Msg::Progress {
             phase: phase.clone(),
             done: 1,
@@ -273,12 +309,87 @@ pub(crate) fn quick_scan(
     Ok(format!("{total} files found"))
 }
 
+/// Log what was found on a volume and send it to the results. Returns how many files.
+fn list_files(
+    src: &dyn Source,
+    p: &Partition,
+    mut files: Vec<FoundFile>,
+    q: &QuickOpts,
+    o: &Out,
+    stop: &AtomicBool,
+) -> usize {
+    let sub = SubSource::new(src, p.start, p.len);
+    if let Some(l) = q.shadow_of {
+        let n = rfs::keep_gone_from(&mut files, l);
+        o.log(
+            Level::Info,
+            format!("Shadow copy of {l}: {n} file(s) in it are deleted or no longer on {l}: today"),
+        );
+    }
+    if q.recycle_names {
+        let n = rfs::recycle::restore_names(&sub, &mut files);
+        if n > 0 {
+            o.log(
+                Level::Ok,
+                format!("Recycle Bin: {n} file(s) got their original names and folders back"),
+            );
+        }
+    }
+    if q.check_erased {
+        let mut th = Throttle::new(100);
+        let n = rfs::mark_erased(&sub, &mut files, &mut |i, t| {
+            if th.ready() {
+                o.send(Msg::Progress {
+                    phase: format!("Partition {} · looking for erased files", p.index),
+                    done: i,
+                    total: t,
+                    bytes: false,
+                });
+            }
+            !stop.load(Ordering::Relaxed)
+        });
+        if n > 0 {
+            o.log(
+                Level::Warn,
+                format!("{n} file(s) hold nothing but zeros: the drive erased them (TRIM)"),
+            );
+        }
+    }
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &files {
+        *by.entry(f.status.label()).or_default() += 1;
+    }
+    let summary: Vec<String> = by.iter().map(|(k, v)| format!("{v} {k}")).collect();
+    o.log(
+        Level::Ok,
+        format!(
+            "Partition {}: {} files ({})",
+            p.index,
+            files.len(),
+            summary.join(", ")
+        ),
+    );
+    for f in files.iter().take(500) {
+        o.log(
+            Level::Debug,
+            format!("  {} · {} · {}", f.status.label(), human(f.size), f.path),
+        );
+    }
+    let n = files.len();
+    let rows: Vec<Row> = files.into_iter().map(|f| Row::file(p, f)).collect();
+    for chunk in rows.chunks(2000) {
+        o.send(Msg::Rows(chunk.to_vec()));
+    }
+    n
+}
+
 /// `opts` comes without `ranges` and `stop`; they are filled in here.
 pub(crate) fn deep_scan(
     src: &dyn Source,
     parts: &[Partition],
     mut opts: carve::Opts,
     free_only: bool,
+    names: bool,
     o: &Out,
     stop: &AtomicBool,
 ) -> Result<String, String> {
@@ -360,7 +471,8 @@ pub(crate) fn deep_scan(
                     None => format!("found {} · {} at 0x{:X}", f.ext, human(f.size), f.offset),
                 },
             );
-            batch.push(Row::carved(f.clone()));
+            let about = names.then(|| carve::naming::about(src, f)).flatten();
+            batch.push(Row::carved(f.clone(), about.as_ref()));
             if th_rows.ready() {
                 o.send(Msg::Rows(std::mem::take(&mut batch)));
             }

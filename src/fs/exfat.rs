@@ -31,7 +31,7 @@ fn le64(b: &[u8], o: usize) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Geo {
+pub(super) struct Geo {
     cs: u64,
     fat_off: u64,
     heap_off: u64,
@@ -40,7 +40,17 @@ struct Geo {
 }
 
 impl Geo {
-    fn parse(b: &[u8]) -> Option<Geo> {
+    /// Where cluster 2 starts, and the cluster size.
+    pub(super) fn data_area(&self) -> (u64, u64) {
+        (self.heap_off, self.cs)
+    }
+
+    /// Bytes from the boot sector to the end of the last cluster.
+    pub(super) fn size(&self) -> u64 {
+        self.heap_off + self.clusters as u64 * self.cs
+    }
+
+    pub(super) fn parse(b: &[u8]) -> Option<Geo> {
         if b.len() < 512 || &b[3..11] != b"EXFAT   " || b[510] != 0x55 || b[511] != 0xAA {
             return None;
         }
@@ -105,6 +115,37 @@ pub fn open(src: &dyn Source) -> Result<ExFat<'_>> {
     bitmap.resize(need as usize, 0xFF);
     fs.bitmap = bitmap;
     Ok(fs)
+}
+
+/// A volume whose allocation bitmap is gone: only `used` tells which places (relative to
+/// the volume) can't hold its files any more.
+pub(super) fn without_bitmap<'a>(
+    src: &'a dyn Source,
+    g: Geo,
+    used: &dyn Fn(u64) -> bool,
+) -> ExFat<'a> {
+    let mut bitmap = vec![0u8; (g.clusters as usize).div_ceil(8)];
+    for k in 0..g.clusters as u64 {
+        if used(g.heap_off + k * g.cs) {
+            bitmap[(k / 8) as usize] |= 1 << (k % 8);
+        }
+    }
+    ExFat {
+        src,
+        g,
+        bitmap,
+        fat: RefCell::default(),
+    }
+}
+
+/// Does `b` start with a file's or folder's entry set?
+pub(super) fn entry_head(b: &[u8]) -> bool {
+    let n = match b {
+        [0x05 | 0x85, n @ 2..=18, ..] => *n as usize,
+        _ => return false,
+    };
+    b.get(..32 * (n + 1))
+        .is_some_and(|s| s[32] & 0x7F == 0x40 && set_checksum(s) == le16(s, 2))
 }
 
 /// One file or folder from a directory entry set.
@@ -387,10 +428,61 @@ impl<'a> ExFat<'a> {
 
     /// List deleted files (and live ones too if `include_live`).
     pub fn scan(&self, include_live: bool) -> Result<Vec<FoundFile>> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
         let root = self.read_chain(self.g.root, None);
-        let mut stack: Vec<(Vec<u8>, String, bool)> = vec![(root, String::new(), false)];
+        let mut out = Vec::new();
+        let start = (root, String::new(), false);
+        self.walk(start, include_live, &mut HashSet::new(), &mut out);
+        self.relayout(&mut out);
+        Ok(out)
+    }
+
+    /// Files of a volume that was formatted or deleted: those its root folder leads to (if
+    /// it still has one), and those in `clusters`, where [`entry_head`] found entries.
+    pub(super) fn scan_lost(&self, root: bool, clusters: &[u32]) -> Vec<FoundFile> {
+        let mut out = Vec::new();
+        // clusters of the folders read so far
+        let mut seen = HashSet::new();
+        if root {
+            let start = (self.read_chain(self.g.root, None), String::new(), false);
+            seen.extend(self.chain(self.g.root, 4096));
+            self.walk(start, true, &mut seen, &mut out);
+        }
+        // folders that others lead to come with those
+        let mut below = HashSet::new();
+        for &c in clusters.iter().filter(|c| !seen.contains(*c)) {
+            let subs = parse_dir(&self.cluster(c)).into_iter().filter(|e| e.dir);
+            for cl in subs.filter_map(|e| self.clusters(&e)) {
+                below.extend(cl.into_iter().filter(|&x| x != c));
+            }
+        }
+        let (tops, rest): (Vec<u32>, Vec<u32>) = clusters.iter().partition(|c| !below.contains(c));
+        for c in tops.into_iter().chain(rest) {
+            if !self.valid(c) || self.used(c) || !seen.insert(c) {
+                continue;
+            }
+            let start = (self.cluster(c), format!("$Orphan/folder_{c}"), true);
+            self.walk(start, true, &mut seen, &mut out);
+        }
+        self.relayout(&mut out);
+        out
+    }
+
+    fn cluster(&self, c: u32) -> Vec<u8> {
+        let mut b = vec![0u8; self.g.cs as usize];
+        read_tolerant(self.src, self.coff(c), &mut b);
+        b
+    }
+
+    /// The files in a folder (its entries, path, whether it was deleted) and below it.
+    /// `seen` gets the clusters of the folders below.
+    fn walk(
+        &self,
+        start: (Vec<u8>, String, bool),
+        include_live: bool,
+        seen: &mut HashSet<u32>,
+        out: &mut Vec<FoundFile>,
+    ) {
+        let mut stack = vec![start];
         while let Some((buf, path, parent_deleted)) = stack.pop() {
             for e in parse_dir(&buf) {
                 let deleted = e.deleted || parent_deleted;
@@ -406,6 +498,7 @@ impl<'a> ExFat<'a> {
                         continue;
                     }
                     if seen.insert(e.first) {
+                        seen.extend(self.clusters(&e).unwrap_or_default());
                         let b = self.read_dir(&e);
                         stack.push((b, full, deleted));
                     }
@@ -416,6 +509,9 @@ impl<'a> ExFat<'a> {
                 }
             }
         }
+    }
+
+    fn relayout(&self, files: &mut [FoundFile]) {
         let space = super::relayout::Space {
             src: self.src,
             base: self.data_area().0,
@@ -423,8 +519,7 @@ impl<'a> ExFat<'a> {
             end: self.g.clusters + 2,
             used: &|c| self.used(c),
         };
-        super::relayout::fix(&space, &mut out);
-        Ok(out)
+        super::relayout::fix(&space, files);
     }
 
     /// Byte ranges (volume-relative, merged) of clusters the bitmap marks free.
@@ -450,7 +545,7 @@ impl<'a> ExFat<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::device::MemSource;
 
@@ -468,13 +563,13 @@ mod tests {
 
     /// A tiny exFAT volume built by hand: boot sector, FAT, bitmap at cluster 2,
     /// root directory at cluster 3.
-    struct Img {
+    pub struct Img {
         d: Vec<u8>,
         root: Vec<u8>,
     }
 
     impl Img {
-        fn new() -> Img {
+        pub fn new() -> Img {
             let mut d = vec![0u8; HEAP_SEC * BPS + CLUSTERS * CS];
             let b = &mut d[..512];
             b[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
@@ -507,7 +602,7 @@ mod tests {
             img.root.extend_from_slice(&e);
             img
         }
-        fn coff(c: u32) -> usize {
+        pub fn coff(c: u32) -> usize {
             HEAP_SEC * BPS + (c as usize - 2) * CS
         }
         fn fat(&mut self, c: u32, v: u32) {
@@ -518,7 +613,7 @@ mod tests {
             let i = c as usize - 2;
             self.d[Img::coff(2) + i / 8] |= 1 << (i % 8);
         }
-        fn write(&mut self, clusters: &[u32], data: &[u8]) {
+        pub fn write(&mut self, clusters: &[u32], data: &[u8]) {
             for (k, ch) in data.chunks(CS).enumerate() {
                 let o = Img::coff(clusters[k]);
                 self.d[o..o + ch.len()].copy_from_slice(ch);
@@ -526,7 +621,7 @@ mod tests {
         }
         /// Entry set for a file; `deleted` clears the in-use bits after the checksum,
         /// as Windows does.
-        fn set(
+        pub fn set(
             name: &str,
             dir: bool,
             first: u32,
@@ -566,7 +661,12 @@ mod tests {
             }
             s
         }
-        fn finish(mut self) -> Vec<u8> {
+        /// A live folder of one cluster in the root.
+        pub fn root_set(&mut self, name: &str, first: u32) {
+            let s = Img::set(name, true, first, CS as u64, true, false);
+            self.root.extend(s);
+        }
+        pub fn finish(mut self) -> Vec<u8> {
             let o = Img::coff(3);
             let root = std::mem::take(&mut self.root);
             self.d[o..o + root.len()].copy_from_slice(&root);

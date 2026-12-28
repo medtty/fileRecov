@@ -9,7 +9,7 @@ use crate::device::{read_exact_at, read_tolerant, Source};
 use crate::partition::FsKind;
 use crate::util::{extension_of, fat_to_unix};
 use anyhow::{bail, Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const EOC: u32 = 0x0FFF_FFFF;
 const BAD: u32 = 0x0FFF_FFF7;
@@ -22,7 +22,7 @@ fn le32(b: &[u8], o: usize) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Geo {
+pub(super) struct Geo {
     bps: u64,
     reserved: u64,
     nfats: u64,
@@ -35,7 +35,39 @@ struct Geo {
 }
 
 impl Geo {
-    fn parse(b: &[u8]) -> Option<Geo> {
+    /// Where cluster 2 starts, and the cluster size.
+    pub(super) fn data_area(&self) -> (u64, u64) {
+        let root = (self.root_entries * 32).div_ceil(self.bps);
+        let start = self.reserved + self.nfats * self.fat_secs + root;
+        (start * self.bps, self.bps * self.spc)
+    }
+
+    /// Bytes from the boot sector to the end of the last cluster.
+    pub(super) fn size(&self) -> u64 {
+        let (base, cs) = self.data_area();
+        base + self.clusters as u64 * cs
+    }
+
+    pub(super) fn kind(&self) -> FsKind {
+        self.kind
+    }
+
+    /// FAT32 with only the data area known.
+    pub(super) fn of_data(base: u64, cs: u64, end: u64) -> Geo {
+        Geo {
+            bps: 512,
+            reserved: base / 512,
+            nfats: 0,
+            root_entries: 0,
+            fat_secs: 0,
+            spc: cs / 512,
+            root_cluster: 0,
+            kind: FsKind::Fat32,
+            clusters: (end.saturating_sub(base) / cs).min(BAD as u64 - 2) as u32,
+        }
+    }
+
+    pub(super) fn parse(b: &[u8]) -> Option<Geo> {
         if b.len() < 512 {
             return None;
         }
@@ -175,6 +207,55 @@ pub fn open(src: &dyn Source) -> Result<Fat<'_>> {
         root_len,
         data_start: root_start + root_len,
     })
+}
+
+/// A volume whose allocation table is gone: only `used` tells which places (relative to
+/// the volume) can't hold its files any more.
+pub(super) fn without_table<'a>(
+    src: &'a dyn Source,
+    g: Geo,
+    used: &dyn Fn(u64) -> bool,
+) -> Fat<'a> {
+    let (data_start, cs) = g.data_area();
+    let n = g
+        .clusters
+        .min(((src.len().saturating_sub(data_start)) / cs) as u32);
+    Fat {
+        src,
+        g,
+        cs,
+        fat: (0..n as u64 + 2)
+            .map(|c| match c.checked_sub(2) {
+                Some(k) if !used(data_start + k * cs) => 0,
+                _ => EOC,
+            })
+            .collect(),
+        root_start: 0,
+        root_len: 0,
+        data_start,
+    }
+}
+
+/// (own cluster, parent's cluster) if a folder starts here: its first two entries are
+/// `.` and `..`. The parent is 0 for folders in the root.
+pub(super) fn folder_head(b: &[u8]) -> Option<(u32, u32)> {
+    let ok = b.len() >= 64
+        && b.starts_with(b".          ")
+        && b[32..].starts_with(b"..         ")
+        && b[11] & 0x18 == 0x10
+        && b[43] & 0x18 == 0x10;
+    let first = |o: usize| (le16(b, o + 20) << 16 | le16(b, o + 26)) as u32;
+    (ok && first(0) >= 2).then(|| (first(0), first(32)))
+}
+
+/// Could this cluster be part of a folder, after its first one?
+fn folder_goes_on(b: &[u8]) -> bool {
+    let e = b.as_chunks::<32>().0;
+    folder_head(b).is_none()
+        && e.iter().take_while(|e| e[0] != 0).all(|e| {
+            let long = e[11] == 0x0F && e[12] == 0 && e[26..28] == [0, 0];
+            long || (e[11] & 0xC8 == 0 && (e[0] >= 0x20 || e[0] == 5))
+        })
 }
 
 fn lfn_checksum(short: &[u8; 11]) -> u8 {
@@ -322,6 +403,17 @@ impl<'a> Fat<'a> {
         self.g.kind
     }
 
+    /// Bytes from the start of the volume to the end of its last cluster.
+    pub(super) fn size(&self) -> u64 {
+        self.data_start + (self.fat.len() as u64 - 2) * self.cs
+    }
+
+    /// Does the allocation table start the way every one does? (Formatting clears the rest
+    /// of it, but a boot sector left behind usually has no table at all.)
+    pub(super) fn has_table(&self) -> bool {
+        self.fat.first().is_some_and(|&f| f & 0xF0 == 0xF0)
+    }
+
     /// Byte ranges (relative to the volume, merged) of data clusters the FAT marks free.
     /// Deleted files live here; everything else belongs to files that still exist.
     pub fn free_ranges(&self) -> Vec<(u64, u64)> {
@@ -392,7 +484,12 @@ impl<'a> Fat<'a> {
                 // directory looks like it continues.
                 let mut cl = c;
                 while self.valid(cl) && buf.len() < 64 * self.cs as usize {
+                    let at = buf.len();
                     self.read_cluster(cl, &mut buf);
+                    if at > 0 && !folder_goes_on(&buf[at..]) {
+                        buf.truncate(at);
+                        break;
+                    }
                     if buf[buf.len() - 32] == 0 {
                         break;
                     }
@@ -430,11 +527,7 @@ impl<'a> Fat<'a> {
 
     fn file(&self, e: &Raw, path: String, deleted: bool) -> FoundFile {
         let fat32 = self.g.kind == FsKind::Fat32;
-        let mut c = if fat32 {
-            (e.hi as u32) << 16 | e.lo as u32
-        } else {
-            e.lo as u32
-        };
+        let mut c = self.first(e);
         let size = e.size as u64;
         let mut runs = Vec::new();
         let status = if size == 0 || c == 0 {
@@ -509,13 +602,76 @@ impl<'a> Fat<'a> {
 
     /// List deleted files (and live ones too if `include_live`).
     pub fn scan(&self, include_live: bool) -> Result<Vec<FoundFile>> {
+        let mut seen = HashSet::new();
+        let mut out = self.walk(include_live, &mut seen);
+        self.relayout(&mut out);
+        Ok(out)
+    }
+
+    /// Files of a volume that was formatted or deleted: those its root folder leads to (if
+    /// it still has one), and those in `folders`, found on the disk by [`folder_head`].
+    pub(super) fn scan_lost(&self, root: bool, folders: &[(u32, u32)]) -> Vec<FoundFile> {
+        let mut seen = HashSet::new();
+        let mut out = if root {
+            self.walk(true, &mut seen)
+        } else {
+            Vec::new()
+        };
+        let left: Vec<(u32, u32, Vec<Raw>)> = folders
+            .iter()
+            .filter(|f| self.valid(f.0) && seen.insert(f.0))
+            .map(|&(c, up)| (c, up, parse_dir(&self.read_dir(&Loc::Contig(c)))))
+            .collect();
+        // a folder's name is in the one above it
+        let mut names: HashMap<u32, (&str, u32)> = HashMap::new();
+        for (c, _, entries) in &left {
+            for e in entries.iter().filter(|e| e.attr & 0x10 != 0) {
+                if e.name != "." && e.name != ".." {
+                    names.entry(self.first(e)).or_insert((&e.name, *c));
+                }
+            }
+        }
+        let above: HashMap<u32, u32> = left.iter().map(|f| (f.0, f.1)).collect();
+        for (c, _, entries) in &left {
+            let mut path = Vec::new();
+            let mut at = *c;
+            loop {
+                let up = above.get(&at).copied().unwrap_or(0);
+                match names.get(&at).filter(|n| n.1 == up) {
+                    Some(&(name, _)) if path.len() < 64 => path.push(name.to_string()),
+                    _ => {
+                        path.push(format!("$Orphan/folder_{at}"));
+                        break;
+                    }
+                }
+                at = up;
+            }
+            path.reverse();
+            let path = path.join("/");
+            for e in entries.iter().filter(|e| e.attr & 0x10 == 0) {
+                out.push(self.file(e, format!("{path}/{}", e.name), true));
+            }
+        }
+        self.relayout(&mut out);
+        out
+    }
+
+    fn first(&self, e: &Raw) -> u32 {
+        if self.g.kind == FsKind::Fat32 {
+            (e.hi as u32) << 16 | e.lo as u32
+        } else {
+            e.lo as u32
+        }
+    }
+
+    /// The files the root folder leads to. `seen` gets the clusters of the folders.
+    fn walk(&self, include_live: bool, seen: &mut HashSet<u32>) -> Vec<FoundFile> {
         let root = if self.g.kind == FsKind::Fat32 {
             Loc::Chain(self.g.root_cluster)
         } else {
             Loc::Root16
         };
         let mut stack = vec![(root, String::new(), false)];
-        let mut seen = HashSet::new();
         let mut out = Vec::new();
         while let Some((loc, path, parent_deleted)) = stack.pop() {
             let buf = self.read_dir(&loc);
@@ -538,11 +694,7 @@ impl<'a> Fat<'a> {
                     format!("{path}/{}", e.name)
                 };
                 if e.attr & 0x10 != 0 {
-                    let c = if self.g.kind == FsKind::Fat32 {
-                        (e.hi as u32) << 16 | e.lo as u32
-                    } else {
-                        e.lo as u32
-                    };
+                    let c = self.first(&e);
                     if self.valid(c) && seen.insert(c) {
                         stack.push((
                             if deleted {
@@ -561,6 +713,10 @@ impl<'a> Fat<'a> {
                 }
             }
         }
+        out
+    }
+
+    fn relayout(&self, files: &mut [FoundFile]) {
         let space = relayout::Space {
             src: self.src,
             base: self.data_start,
@@ -568,8 +724,7 @@ impl<'a> Fat<'a> {
             end: self.fat.len() as u32,
             used: &|c| !self.free(c),
         };
-        relayout::fix(&space, &mut out);
-        Ok(out)
+        relayout::fix(&space, files);
     }
 }
 

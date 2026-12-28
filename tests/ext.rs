@@ -1,8 +1,8 @@
 //! Undelete on ext4 and ext3 volumes made by `fixtures/make_ext.py`: the deleted files'
 //! inodes, index blocks and names are wiped, and only the journal still has them.
 
-use frecov::device::MemSource;
-use frecov::fs::{self, ext, FoundFile, Status};
+use frecov::device::{MemSource, SubSource};
+use frecov::fs::{self, ext, lost, FoundFile, Status};
 use frecov::partition::{self, FsKind};
 
 fn volume(z: &[u8]) -> MemSource {
@@ -139,6 +139,33 @@ fn damaged_volumes_do_not_panic() {
                 }
                 e.free_ranges();
             }
+        }
+    }
+}
+
+/// The partition table and the first superblock are gone: the copies lead to the volume.
+#[test]
+fn deleted_partition() {
+    const AT: usize = 1 << 20;
+    for (k, MemSource(volume)) in volumes().into_iter().enumerate() {
+        for gone in [0, 4096] {
+            let mut d = vec![0u8; AT + volume.len() + 4096];
+            d[AT..AT + volume.len()].copy_from_slice(&volume);
+            d[AT..AT + gone].fill(0);
+            let src = MemSource(d);
+            let in_use = lost::InUse::read(&src, &[]);
+            let all = (0, src.0.len() as u64);
+            let found = lost::find(&src, &[], &in_use, all, &mut |_| true).unwrap();
+            assert_eq!(found.len(), 1, "volume {k}, {gone}");
+            let p = &found[0].part;
+            assert_eq!((p.fs, p.start), (FsKind::Ext, AT as u64));
+            let files = found[0].files(&src, &in_use, &mut |_, _| true).unwrap();
+            let f = files.iter().find(|f| f.path == "Docs/report.txt").unwrap();
+            assert_eq!(f.status, Status::Good);
+            let sub = SubSource::new(&src, p.start, p.len);
+            let mut got = Vec::new();
+            fs::write_content(&sub, f, &mut got).unwrap();
+            assert!(got == content("Docs/report.txt", 9000));
         }
     }
 }

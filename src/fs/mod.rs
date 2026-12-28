@@ -4,6 +4,7 @@
 pub mod exfat;
 pub mod ext;
 pub mod fat;
+pub mod lost;
 pub mod ntfs;
 pub mod packed;
 pub mod recycle;
@@ -24,6 +25,8 @@ pub enum Status {
     Partial,
     /// Deleted; all clusters are now used by other files.
     Overwritten,
+    /// Deleted, and its place on the disk holds nothing but zeros (an SSD with TRIM).
+    Erased,
     /// Nothing to recover (empty file, no data pointer).
     NoData,
     /// Data layout this version cannot read.
@@ -38,6 +41,7 @@ impl Status {
             Status::Good => "good".into(),
             Status::Partial => "partial".into(),
             Status::Overwritten => "overwritten".into(),
+            Status::Erased => "erased".into(),
             Status::NoData => "no-data".into(),
             Status::Unsupported(why) => format!("unsupported ({why})"),
             Status::Live => "live".into(),
@@ -48,7 +52,7 @@ impl Status {
         match self {
             Status::Good | Status::Partial | Status::Live => true,
             Status::Overwritten => include_overwritten,
-            Status::NoData | Status::Unsupported(_) => false,
+            Status::Erased | Status::NoData | Status::Unsupported(_) => false,
         }
     }
 }
@@ -101,6 +105,71 @@ pub fn keep_gone_from(files: &mut Vec<FoundFile>, letter: char) -> usize {
         }
     }
     files.len()
+}
+
+/// Mark the files whose place on the disk reads as zeros, as on an SSD that was told they
+/// are deleted. Looks at the start of each file, and at more of it if that is zero.
+/// `progress(done, total)` returns false to stop. Returns how many there are.
+pub fn mark_erased(
+    src: &dyn Source,
+    files: &mut [FoundFile],
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> usize {
+    const PLACES: u64 = 16;
+    let mut order: Vec<(u64, usize)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.status, Status::Good | Status::Partial))
+        .filter_map(|(k, f)| Some((data_runs(f).first()?.0, k)))
+        .collect();
+    order.sort_unstable();
+    let total = order.len() as u64;
+    let mut buf = [0u8; 4096];
+    let mut n = 0;
+    for (done, (_, k)) in order.into_iter().enumerate() {
+        if !progress(done as u64, total) {
+            break;
+        }
+        let runs = data_runs(&files[k]);
+        let size: u64 = runs.iter().map(|r| r.1).sum();
+        let step = (size / PLACES).max(4096);
+        // unreadable is not erased
+        let mut zero = |at: u64| {
+            let mut skip = at;
+            for &(off, len) in &runs {
+                if skip < len {
+                    let n = (len - skip).min(4096) as usize;
+                    return crate::device::read_exact_at(src, off + skip, &mut buf[..n]).is_ok()
+                        && buf[..n].iter().all(|&b| b == 0);
+                }
+                skip -= len;
+            }
+            true
+        };
+        if (0..size).step_by(step as usize).all(&mut zero) {
+            files[k].status = Status::Erased;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Where the file's bytes are on the disk: (offset, length), without holes and slack.
+fn data_runs(f: &FoundFile) -> Vec<(u64, u64)> {
+    let (runs, mut left) = match &f.extents {
+        Extents::Runs(r) => (r, f.size),
+        Extents::Packed(p) => (&p.runs, u64::MAX),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for r in runs {
+        let n = r.len.min(left);
+        left -= n;
+        if let Some(off) = r.off.filter(|_| n > 0) {
+            out.push((off, n));
+        }
+    }
+    out
 }
 
 /// Merge consecutive runs.
@@ -242,4 +311,36 @@ pub fn unallocated(src: &dyn Source, parts: &[Partition]) -> (Vec<(u64, u64)>, u
         out.push((cursor, src.len()));
     }
     (out, trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemSource;
+
+    #[test]
+    fn erased_files() {
+        let mut d = vec![0u8; 1 << 20];
+        d[100_000] = 1; // inside b, away from its start
+        d[300_000] = 1; // just behind c
+        let file = |path: &str, runs: &[(Option<u64>, u64)], size| FoundFile {
+            id: 0,
+            path: path.into(),
+            size,
+            deleted: true,
+            status: Status::Good,
+            mtime: None,
+            extents: Extents::Runs(runs.iter().map(|&(off, len)| Run { off, len }).collect()),
+        };
+        let mut files = [
+            file("a", &[(Some(0), 8192), (Some(16384), 4096)], 10_000),
+            file("b", &[(Some(98_304), 4096)], 4000),
+            file("c", &[(Some(299_008), 4096)], 992),
+            file("hole", &[(None, 4096)], 4096),
+            file("beyond", &[(Some(2 << 20), 4096)], 4096),
+        ];
+        assert_eq!(mark_erased(&MemSource(d), &mut files, &mut |_, _| true), 2);
+        let erased = files.iter().filter(|f| f.status == Status::Erased);
+        assert_eq!(erased.map(|f| &f.path).collect::<Vec<_>>(), ["a", "c"]);
+    }
 }

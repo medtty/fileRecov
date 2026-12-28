@@ -451,6 +451,8 @@ pub enum Badge {
     Good,
     Partial,
     Overwritten,
+    /// Nothing but zeros left (an SSD with TRIM).
+    Erased,
     Carved,
     CopyFound,
     Repaired,
@@ -470,6 +472,7 @@ impl Badge {
             Badge::Good => (ic::CHECK, "GOOD", MINT, LineStyle::Solid, 1.0),
             Badge::Partial => (ic::SQUARE_HALF, "PARTIAL", SAND, LineStyle::Solid, 1.0),
             Badge::Overwritten => (ic::X, "OVERWRITTEN", ROSE, LineStyle::Dashed, 0.0),
+            Badge::Erased => (ic::X, "ERASED", ROSE, LineStyle::Dashed, 0.0),
             Badge::Carved => (ic::SELECTION, "CARVED", ICE, LineStyle::Dotted, 0.0),
             Badge::CopyFound => (ic::COPY, "COPY FOUND", MINT, LineStyle::Solid, 0.4),
             Badge::Repaired => (ic::WRENCH, "REPAIRED", ICE, LineStyle::Solid, 1.0),

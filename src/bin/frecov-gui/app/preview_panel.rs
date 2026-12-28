@@ -183,20 +183,20 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(v).font(mono(11.5)).color(c)).wrap());
             });
         }
-        if matches!(
-            r.status,
-            RowStatus::Fs(Status::Overwritten | Status::Partial)
-        ) && self.job.is_none()
-        {
+        if r.status.lost() && self.job.is_none() {
             ui.add_space(16.0);
             widgets::section(ui, "What can still help");
             ui.add_space(8.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new(
-                        "Parts of this file's old place on the disk now hold other data, and those bytes cannot come back. \
-                         A copy may still exist: elsewhere on this drive, or as the thumbnail Windows kept when the file was shown in Explorer.",
-                    )
+                    RichText::new(format!(
+                        "{} A copy may still exist: elsewhere on this drive, or as the thumbnail Windows kept when the file was shown in Explorer.",
+                        if r.status == RowStatus::Fs(Status::Erased) {
+                            "This file's old place on the disk holds nothing but zeros: the SSD erased it after it was deleted (TRIM)."
+                        } else {
+                            "Parts of this file's old place on the disk now hold other data, and those bytes cannot come back."
+                        }
+                    ))
                     .font(sans(12.0))
                     .color(TEXT2),
                 )

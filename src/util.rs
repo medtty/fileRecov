@@ -133,6 +133,13 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Unix seconds of a date and time, None if there is no such date.
+pub fn unix_time(y: i64, m: u32, d: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
+    let days = days_from_civil(y, m.clamp(1, 12), d);
+    let real = civil_from_days(days) == (y, m, d) && hour < 24 && min < 60 && sec < 61;
+    real.then_some(days * 86400 + (hour * 3600 + min * 60 + sec) as i64)
+}
+
 /// `YYYY-MM-DD HH:MM:SS` (UTC).
 pub fn fmt_unix(secs: i64) -> String {
     let days = secs.div_euclid(86400);

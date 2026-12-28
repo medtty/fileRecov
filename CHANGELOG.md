@@ -6,6 +6,13 @@ First public version.
 
 - Quick scan (undelete) for NTFS, FAT12/16/32, exFAT and ext2/3/4 with names, folders and
   dates. On ext, inodes, extent blocks and folders are read from old copies in the journal
+- Lost partition scan (`undelete --lost`): searches the disk for leftover MFT records, FAT and
+  exFAT folders, boot sectors, superblocks and their copies, and lists the files of formatted
+  or deleted volumes with names and folders
+- SSDs with TRIM: a warning when one is opened, and files whose place reads as zeros are
+  marked `erased` instead of `good`
+- Deep scan names files by what is in them: date and camera, document title, artist and
+  title, program name. `--plain-names` and a setting turn it off
 - NTFS: compressed files (LZNT1), and files whose run list is spread over several records
 - Deep scan (carving) for 14 format families (40+ extensions) with format-aware end detection
 - Disk imaging with bad-sector retries and a mapfile

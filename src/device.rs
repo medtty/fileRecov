@@ -194,6 +194,27 @@ fn parse_shadow_list(text: &str) -> Vec<ShadowCopy> {
 }
 
 /// A disk, volume, or image file opened read-only.
+/// Is this a disk or volume that erases deleted files by itself (an SSD with TRIM)?
+/// False where that can't be told, and for shadow copies, whose data is kept.
+pub fn erases_deleted(spec: &str) -> bool {
+    let path = normalize_spec(spec);
+    is_raw_device(&path)
+        && shadow_volume_letter(spec).is_none()
+        && !path.contains("ShadowCopy")
+        && platform::trims(&path).unwrap_or(false)
+}
+
+/// Can files on this source have been erased behind the filesystem's back? Also true for
+/// images, which may be of such a drive.
+pub fn may_be_erased(spec: &str) -> bool {
+    !is_raw_device(&normalize_spec(spec)) || erases_deleted(spec)
+}
+
+/// What to tell someone who scans such a drive.
+pub const ERASES_NOTE: &str = "this is an SSD that erases deleted files by itself (TRIM), often \
+    within seconds. Expect little from what was deleted; files that already read as zeros are \
+    marked \"erased\". Older copies may be in a shadow copy, the thumbnail cache or a backup";
+
 pub struct DiskSource {
     file: File,
     len: u64,
@@ -369,15 +390,37 @@ pub(crate) mod platform {
 
     pub const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
     pub const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const DEVICE_TRIM_PROPERTY: u32 = 8;
+
+    /// Does Windows tell this disk or volume which space is free? Needs no rights to its
+    /// contents.
+    pub fn trims(path: &str) -> io::Result<bool> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(0x1 | 0x2)
+            .open(path)?;
+        let mut query = [0u8; 12];
+        query[..4].copy_from_slice(&DEVICE_TRIM_PROPERTY.to_le_bytes());
+        // version, size, TrimEnabled
+        let mut out = [0u8; 12];
+        let n = ioctl(&f, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut out)?;
+        Ok(n > 8 && out[8] != 0)
+    }
 
     pub fn ioctl_out(f: &File, code: u32, out: &mut [u8]) -> io::Result<usize> {
+        ioctl(f, code, &[], out)
+    }
+
+    fn ioctl(f: &File, code: u32, arg: &[u8], out: &mut [u8]) -> io::Result<usize> {
         let mut ret = 0u32;
         let ok = unsafe {
             DeviceIoControl(
                 f.as_raw_handle(),
                 code,
-                std::ptr::null(),
-                0,
+                arg.as_ptr() as *const c_void,
+                arg.len() as u32,
                 out.as_mut_ptr() as *mut c_void,
                 out.len() as u32,
                 &mut ret,
@@ -417,6 +460,10 @@ pub(crate) mod platform {
 
     pub fn pread(f: &File, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         f.read_at(buf, off)
+    }
+
+    pub fn trims(_path: &str) -> io::Result<bool> {
+        Ok(false)
     }
 }
 

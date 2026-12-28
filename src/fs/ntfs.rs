@@ -22,7 +22,16 @@ pub struct Ntfs<'a> {
     cs: u64,
     rs: u64,
     clusters: u64,
-    mft: Vec<CRun>,
+    mft: Vec<MftPiece>,
+}
+
+/// Consecutive MFT records in one place: `n` of them from record `first` on, at byte `off`
+/// of the volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MftPiece {
+    pub first: u64,
+    pub off: u64,
+    pub n: u64,
 }
 
 struct FName {
@@ -64,6 +73,59 @@ struct Node {
     pseq: u16,
     seq: u16,
     deleted: bool,
+}
+
+/// The boot sector's numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Geo {
+    pub sector: u64,
+    /// Cluster size.
+    pub cs: u64,
+    /// MFT record size.
+    pub rs: u64,
+    pub clusters: u64,
+    pub sectors: u64,
+    pub mft: u64,
+}
+
+impl Geo {
+    pub(super) fn parse(b: &[u8]) -> Result<Geo> {
+        if b.len() < 512 || &b[3..11] != b"NTFS    " {
+            bail!("not an NTFS volume");
+        }
+        let sector = u16::from_le_bytes([b[11], b[12]]) as u64;
+        if !matches!(sector, 512 | 1024 | 2048 | 4096) {
+            bail!("bad NTFS sector size {sector}");
+        }
+        let raw = b[13];
+        let spc = if raw <= 0x80 {
+            raw as u64
+        } else {
+            1u64.checked_shl(256 - raw as u32).unwrap_or(0)
+        };
+        if spc == 0 || spc > 1 << 16 {
+            bail!("bad NTFS cluster size");
+        }
+        let cs = sector * spc;
+        let sectors = u64::from_le_bytes(b[40..48].try_into()?);
+        let cpr = b[64] as i8;
+        let rs = if cpr > 0 {
+            cpr as u64 * cs
+        } else {
+            1u64.checked_shl(-(cpr as i32) as u32).unwrap_or(0)
+        };
+        if !(256..=65536).contains(&rs) || !rs.is_power_of_two() {
+            bail!("bad MFT record size {rs}");
+        }
+        Ok(Geo {
+            sector,
+            cs,
+            rs,
+            clusters: sectors / spc,
+            sectors,
+            mft: u64::from_le_bytes(b[48..56].try_into()?),
+        })
+    }
 }
 
 fn u16at(b: &[u8], o: usize) -> Option<u16> {
@@ -244,57 +306,154 @@ fn parse_record(rec: &mut [u8]) -> Option<Rec> {
 pub fn open(src: &dyn Source) -> Result<Ntfs<'_>> {
     let mut b = [0u8; 512];
     read_exact_at(src, 0, &mut b).context("cannot read NTFS boot sector")?;
-    if &b[3..11] != b"NTFS    " {
-        bail!("not an NTFS volume");
-    }
-    let bps = u16::from_le_bytes([b[11], b[12]]) as u64;
-    if !matches!(bps, 512 | 1024 | 2048 | 4096) {
-        bail!("bad NTFS sector size {bps}");
-    }
-    let raw = b[13];
-    let spc = if raw <= 0x80 {
-        raw as u64
-    } else {
-        1u64 << (256 - raw as u32)
-    };
-    if spc == 0 {
-        bail!("bad NTFS cluster size");
-    }
-    let cs = bps * spc;
-    let clusters = u64::from_le_bytes(b[40..48].try_into()?) / spc;
-    let mft_lcn = u64::from_le_bytes(b[48..56].try_into()?);
-    let cpr = b[64] as i8;
-    let rs = if cpr > 0 {
-        cpr as u64 * cs
-    } else {
-        1u64 << (-(cpr as i32)) as u32
-    };
-    if !(256..=65536).contains(&rs) || !rs.is_power_of_two() {
-        bail!("bad MFT record size {rs}");
-    }
-    let mut rec = vec![0u8; rs as usize];
-    read_exact_at(src, mft_lcn * cs, &mut rec).context("cannot read $MFT")?;
+    open_with(src, &Geo::parse(&b)?)
+}
+
+/// Open a volume whose boot sector is known from elsewhere.
+pub(super) fn open_with<'a>(src: &'a dyn Source, g: &Geo) -> Result<Ntfs<'a>> {
+    let mut rec = vec![0u8; g.rs as usize];
+    let at = g.mft.checked_mul(g.cs).context("bad $MFT place")?;
+    read_exact_at(src, at, &mut rec).context("cannot read $MFT")?;
     let r0 = parse_record(&mut rec).context("MFT record 0 is damaged (try `carve`)")?;
-    let mft = match r0.data {
+    let runs = match r0.data {
         Some(RecData::NonRes { runs, .. }) if !runs.is_empty() => runs,
         _ => bail!("cannot locate the $MFT data runs"),
     };
-    Ok(Ntfs {
-        src,
-        cs,
-        rs,
-        clusters,
-        mft,
-    })
+    let (mut mft, mut first) = (Vec::new(), 0);
+    for r in runs {
+        let n = r.len.saturating_mul(g.cs) / g.rs;
+        if let Some(l) = r.lcn {
+            let off = l * g.cs;
+            mft.push(MftPiece { first, off, n });
+        }
+        first += n;
+    }
+    Ok(Ntfs::from_pieces(src, g, mft))
+}
+
+/// Number and size of the MFT record at the start of `b`, if there is an intact one.
+/// (Windows before XP didn't store the number.)
+pub(super) fn record_head(b: &[u8]) -> Option<(u64, u64)> {
+    if b.get(..4)? != b"FILE" || u16at(b, 4)? < 48 {
+        return None;
+    }
+    let rs = u32at(b, 28)? as usize;
+    if !matches!(rs, 1024 | 2048 | 4096) || u32at(b, 24)? as usize > rs {
+        return None;
+    }
+    let mut rec = b.get(..rs)?.to_vec();
+    (u16at(b, 6)? as usize == rs / 512 + 1 && fixup(&mut rec))
+        .then_some((u32at(b, 44)? as u64, rs as u64))
+}
+
+/// First cluster of the data of the record at the start of `b`.
+pub(super) fn first_cluster(b: &[u8]) -> Option<u64> {
+    match parse_record(&mut b.to_vec())?.data? {
+        RecData::NonRes { runs, .. } => runs.first()?.lcn,
+        _ => None,
+    }
 }
 
 impl<'a> Ntfs<'a> {
+    /// A volume whose MFT, or what is left of it, is in these places. Record numbers must
+    /// not overlap.
+    pub(super) fn from_pieces(src: &'a dyn Source, g: &Geo, mut mft: Vec<MftPiece>) -> Self {
+        mft.sort_by_key(|p| p.first);
+        Ntfs {
+            src,
+            cs: g.cs,
+            rs: g.rs,
+            clusters: g.clusters,
+            mft,
+        }
+    }
+
+    pub(super) fn mft_pieces(&self) -> &[MftPiece] {
+        &self.mft
+    }
+
     pub fn cluster_size(&self) -> u64 {
         self.cs
     }
 
     pub fn record_count(&self) -> u64 {
-        self.mft.iter().map(|r| r.len).sum::<u64>() * self.cs / self.rs
+        self.mft.iter().map(|p| p.n).sum()
+    }
+
+    /// `$Bitmap`: its size, and its content unless it is larger than the volume needs.
+    fn bitmap(&self, read: bool) -> Option<(u64, Vec<u8>)> {
+        let p = self
+            .mft
+            .iter()
+            .find(|p| (p.first..p.first + p.n).contains(&6))?;
+        let mut rec = vec![0u8; self.rs as usize];
+        read_exact_at(self.src, p.off + (6 - p.first) * self.rs, &mut rec).ok()?;
+        match parse_record(&mut rec)?.data? {
+            RecData::Resident(d) => Some((d.len() as u64, d)),
+            RecData::NonRes { runs, size, .. } => {
+                let n = if read {
+                    size.min(self.clusters.div_ceil(8))
+                } else {
+                    0
+                };
+                Some((size, self.read_runs(&runs, n)))
+            }
+            RecData::Unsupported(_) => None,
+        }
+    }
+
+    /// How many clusters the volume has, going by the size of `$Bitmap`.
+    pub(super) fn count_clusters(&self) -> Option<u64> {
+        self.bitmap(false).map(|b| b.0 * 8)
+    }
+
+    /// Up to `max` files with data outside their record: (path, first cluster).
+    pub(super) fn samples(&self, max: usize, want: &dyn Fn(&str) -> bool) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        const AT_ONCE: u64 = 256;
+        // enough to tell, also on a disk full of files of other types
+        let mut left = 1 << 18;
+        let rs = self.rs as usize;
+        let mut buf = vec![0u8; AT_ONCE as usize * rs];
+        for p in &self.mft {
+            for k in (0..p.n).step_by(AT_ONCE as usize) {
+                let n = AT_ONCE.min(p.n - k) as usize;
+                if out.len() >= max || left < n {
+                    return out;
+                }
+                left -= n;
+                read_tolerant(self.src, p.off + k * self.rs, &mut buf[..n * rs]);
+                for rec in buf[..n * rs].chunks_exact_mut(rs) {
+                    let Some(r) = parse_record(rec) else { continue };
+                    let (Some(n), Some(RecData::NonRes { runs, unit: 0, .. })) = (r.name, r.data)
+                    else {
+                        continue;
+                    };
+                    match runs.first().and_then(|r| r.lcn) {
+                        Some(l) if out.len() < max && want(&n.name) => out.push((n.name, l)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Byte ranges (relative to the volume, merged) of clusters `$Bitmap` marks in use.
+    /// None if it can't be read.
+    pub(super) fn used_ranges(&self) -> Option<Vec<(u64, u64)>> {
+        let bits = self.bitmap(true)?.1;
+        let mut v: Vec<(u64, u64)> = Vec::new();
+        for c in 0..self.clusters {
+            if bits.get((c / 8) as usize)? >> (c % 8) & 1 == 0 {
+                continue;
+            }
+            match v.last_mut() {
+                Some(l) if l.1 == c * self.cs => l.1 += self.cs,
+                _ => v.push((c * self.cs, (c + 1) * self.cs)),
+            }
+        }
+        Some(v)
     }
 
     fn read_runs(&self, runs: &[CRun], size: u64) -> Vec<u8> {
@@ -357,21 +516,15 @@ impl<'a> Ntfs<'a> {
         let mut extra: HashMap<u64, Vec<Rec>> = HashMap::new();
         let mut bitmap_data: Option<RecData> = None;
         let mut buf = vec![0u8; (1usize << 20).max(rs)];
-        let mut idx = 0u64;
+        let mut read = 0u64;
 
-        for run in &self.mft {
-            let bytes = run.len * self.cs;
-            let Some(lcn) = run.lcn else {
-                for _ in 0..bytes / self.rs {
-                    nodes.push(None);
-                    idx += 1;
-                }
-                continue;
-            };
+        for piece in &self.mft {
+            let bytes = piece.n * self.rs;
+            let mut idx = piece.first;
             let mut done = 0u64;
             while done < bytes {
                 let n = ((bytes - done) as usize).min(buf.len());
-                read_tolerant(self.src, lcn * self.cs + done, &mut buf[..n]);
+                read_tolerant(self.src, piece.off + done, &mut buf[..n]);
                 for k in 0..n / rs {
                     let node = parse_record(&mut buf[k * rs..(k + 1) * rs]).and_then(|rec| {
                         if rec.base != 0 {
@@ -407,9 +560,10 @@ impl<'a> Ntfs<'a> {
                     });
                     nodes.push(node);
                     idx += 1;
+                    read += 1;
                 }
                 done += n as u64;
-                if !progress(idx, total) {
+                if !progress(read, total) {
                     bail!("cancelled");
                 }
             }
@@ -419,6 +573,25 @@ impl<'a> Ntfs<'a> {
             Some(RecData::NonRes { runs, size, .. }) => Some(self.read_runs(&runs, size)),
             Some(RecData::Resident(d)) => Some(d),
             _ => None,
+        };
+
+        // `nodes` holds the records of all pieces one after the other
+        let mut starts = Vec::with_capacity(self.mft.len());
+        let mut at = 0;
+        for p in &self.mft {
+            starts.push(at);
+            at += p.n;
+        }
+        let node = |rec: u64| {
+            let k = self
+                .mft
+                .partition_point(|p| p.first <= rec)
+                .checked_sub(1)?;
+            let (p, i) = (&self.mft[k], rec - self.mft[k].first);
+            nodes
+                .get((starts[k] + i) as usize)?
+                .as_ref()
+                .filter(|_| i < p.n)
         };
 
         let mut out = Vec::with_capacity(cands.len());
@@ -494,7 +667,7 @@ impl<'a> Ntfs<'a> {
             };
             out.push(FoundFile {
                 id: idx,
-                path: path_of(&nodes, idx),
+                path: path_of(&node, idx),
                 size,
                 deleted,
                 status,
@@ -580,11 +753,11 @@ fn drop_lost_units(runs: &mut Vec<CRun>, unit: u64, in_use: &dyn Fn(u64) -> bool
     *runs = out;
 }
 
-fn path_of(nodes: &[Option<Node>], rec: u64) -> String {
+fn path_of<'n>(node: &dyn Fn(u64) -> Option<&'n Node>, rec: u64) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let mut cur = rec;
     for depth in 0.. {
-        let Some(n) = nodes.get(cur as usize).and_then(|n| n.as_ref()) else {
+        let Some(n) = node(cur) else {
             parts.push("$Orphan");
             break;
         };
@@ -598,7 +771,7 @@ fn path_of(nodes: &[Option<Node>], rec: u64) -> String {
         }
         // Parent must still be the same folder: sequence matches (a deleted folder's
         // sequence is bumped by one when it is freed).
-        match nodes.get(n.parent as usize).and_then(|p| p.as_ref()) {
+        match node(n.parent) {
             Some(p) if p.seq == n.pseq || (p.deleted && p.seq == n.pseq.wrapping_add(1)) => {
                 cur = n.parent
             }
@@ -620,11 +793,11 @@ pub(crate) mod tests {
     const CS: usize = 4096;
     const RS: usize = 1024;
 
-    fn put(b: &mut [u8], o: usize, v: &[u8]) {
+    pub fn put(b: &mut [u8], o: usize, v: &[u8]) {
         b[o..o + v.len()].copy_from_slice(v);
     }
 
-    fn attr_res(ty: u32, value: &[u8]) -> Vec<u8> {
+    pub fn attr_res(ty: u32, value: &[u8]) -> Vec<u8> {
         let len = (24 + value.len()).div_ceil(8) * 8;
         let mut a = vec![0u8; len];
         put(&mut a, 0, &ty.to_le_bytes());
@@ -636,7 +809,7 @@ pub(crate) mod tests {
         a
     }
 
-    fn attr_nonres(ty: u32, runlist: &[u8], size: u64, clusters: u64) -> Vec<u8> {
+    pub fn attr_nonres(ty: u32, runlist: &[u8], size: u64, clusters: u64) -> Vec<u8> {
         let len = (64 + runlist.len()).div_ceil(8) * 8;
         let mut a = vec![0u8; len];
         put(&mut a, 0, &ty.to_le_bytes());
@@ -652,7 +825,7 @@ pub(crate) mod tests {
         a
     }
 
-    fn fname(parent: u64, pseq: u16, name: &str) -> Vec<u8> {
+    pub fn fname(parent: u64, pseq: u16, name: &str) -> Vec<u8> {
         let u: Vec<u16> = name.encode_utf16().collect();
         let mut v = vec![0u8; 66 + u.len() * 2];
         put(&mut v, 0, &(parent | (pseq as u64) << 48).to_le_bytes());
@@ -665,7 +838,7 @@ pub(crate) mod tests {
         attr_res(0x30, &v)
     }
 
-    fn record(flags: u16, seq: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
+    pub fn record(flags: u16, seq: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
         let mut r = vec![0u8; RS];
         put(&mut r, 0, b"FILE");
         put(&mut r, 4, &48u16.to_le_bytes());

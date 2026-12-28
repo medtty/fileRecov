@@ -8,8 +8,10 @@ src/
 ├── reader.rs           buffered random-access reader over a Source
 ├── partition.rs        MBR / GPT parsing, filesystem detection (NTFS, FAT, exFAT, ext, ISO9660 …)
 ├── fs/
-│   ├── mod.rs          FoundFile, data runs, status (good / partial / overwritten)
+│   ├── mod.rs          FoundFile, data runs, status (good / partial / overwritten / erased)
 │   ├── ntfs.rs         MFT walk: deleted records, data runs, $Bitmap reuse check
+│   ├── lost.rs         formatted or deleted volumes: one pass over the disk for boot sectors,
+│                       MFT records and folders, then the readers on what was found
 │   ├── packed.rs       NTFS compressed files (LZNT1)
 │   ├── ext.rs          ext2/3/4: inodes, extents, folders, old copies of them in the journal
 │   ├── fat.rs          FAT12/16/32 directory walk, deleted entries, contiguity guess
@@ -24,6 +26,7 @@ src/
 │   ├── sigs.rs         one entry per file type: header bytes + format-aware end finder
 │   ├── jpegfrag.rs     JPEG Huffman check (baseline, progressive), multi-piece rebuild
 │   ├── crcfrag.rs      PNG and ZIP in pieces: places the cuts by the files' checksums
+│   ├── naming.rs       names for carved files from EXIF, ID3, MP4, PDF and Office metadata
 │   ├── checkpoint.rs   how far a scan got, as text; a later scan goes on from it
 │   └── mp4pair.rs      joins videos with a standalone moov, follows fragmented samples
 ├── repair.rs           integrity check and repair for JPEG, PNG, ZIP/Office, PDF;
@@ -38,7 +41,7 @@ src/
     ├── app/            App state (mod.rs) and one file per screen:
     │                   header, setup, results (list + grid), preview_panel, recovered,
     │                   activity; jobs.rs starts background work; demo.rs has debug hooks
-    ├── scan.rs         background workers: drive list, quick scan, deep scan, imaging
+    ├── scan.rs         background workers: drive list, quick, lost partition and deep scan, imaging
     ├── recover.rs      background worker: copy out, report, check and repair
     ├── preview/        what the side panel and thumbnails show, read from the source:
     │                   mod.rs routes by type; docs.rs Office/text/PDF; video.rs explains
@@ -65,6 +68,13 @@ docs/                   screenshots, design brief, this file
    name, path, dates and a list of data runs. Runs whose clusters are now used by other
    files are marked as zero runs, which gives the `partial` / `overwritten` status and
    the "N% intact" figure.
+   **Lost partition scan** (`fs::lost`) reads everything today's filesystems don't use.
+   A boot sector (or its copy), or the first two MFT records with the place of
+   `$MFTMirr`, gives a volume that opens and is read whole. MFT records of no such volume
+   are grouped by record number; the volume start and cluster size are those that put the
+   headers of files where the records say. Two FAT folders give both, since each names its
+   own cluster. Space used today is then taken out of every file, and a file whose first
+   bytes don't fit its type is `overwritten`.
 3. **Deep scan** reads the range sequentially in 4 MiB chunks, the next one on a second
    thread while the current one is searched. A 256-entry table of possible first bytes
    rejects most offsets with one lookup; the rest are checked against all signatures, and on a match lets that type's end finder walk the format's

@@ -29,6 +29,8 @@ pub struct Settings {
     pub rebuild_pieces: bool,
     /// Deep scan: decode every photo, not only those that look damaged.
     pub decode_all: bool,
+    /// Deep scan: name files by the date, title or artist found in them.
+    pub content_names: bool,
     // recovery
     pub out_dir: String,
     pub write_report: bool,
@@ -81,6 +83,7 @@ impl Default for Settings {
             min_kib: 0,
             rebuild_pieces: true,
             decode_all: false,
+            content_names: true,
             out_dir: std::env::current_dir()
                 .unwrap_or_default()
                 .join("recovered")
@@ -215,6 +218,7 @@ impl Settings {
                 "min_kib" => s.min_kib = one_of(v, &[0, 4, 16, 64, 256], 0),
                 "rebuild_pieces" => s.rebuild_pieces = b,
                 "decode_all" => s.decode_all = b,
+                "content_names" => s.content_names = b,
                 "out_dir" if !v.is_empty() => s.out_dir = v.to_string(),
                 "write_report" => s.write_report = b,
                 "repair" => s.repair = b,
@@ -256,6 +260,7 @@ impl Settings {
             ("min_kib", self.min_kib.to_string()),
             ("rebuild_pieces", self.rebuild_pieces.to_string()),
             ("decode_all", self.decode_all.to_string()),
+            ("content_names", self.content_names.to_string()),
             ("out_dir", self.out_dir.clone()),
             ("write_report", self.write_report.to_string()),
             ("repair", self.repair.to_string()),
@@ -613,6 +618,13 @@ fn scanning(ui: &mut egui::Ui, s: &mut Settings) {
                 &mut s.decode_all,
             );
         });
+        toggle_row(
+            ui,
+            "Name files by their contents",
+            "The old names are lost, but photos hold their date and camera, documents a title \
+             and songs an artist. Off: names are only the place on the disk.",
+            &mut s.content_names,
+        );
     });
 }
 
@@ -987,6 +999,7 @@ fn reset_page(s: &mut Settings, k: usize) {
             s.min_kib = d.min_kib;
             s.rebuild_pieces = d.rebuild_pieces;
             s.decode_all = d.decode_all;
+            s.content_names = d.content_names;
         }
         2 => {
             // the save folder is the user's choice and stays

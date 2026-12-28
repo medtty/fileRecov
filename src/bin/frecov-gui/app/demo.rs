@@ -1,13 +1,13 @@
 //! Debug-build hooks that drive the app for screenshots and manual tests.
 //!
-//! `FRECOV_DEMO_SCAN=quick|deep|image` starts that scan once the source is open;
+//! `FRECOV_DEMO_SCAN=quick|lost|deep|image` starts that scan once the source is open;
 //! `FRECOV_DEMO_AFTER=preview[:name] | thumbs:<dir> | recover:<dir>` acts on the
 //! results; `FRECOV_DEMO_GRID` shows the grid. Release builds ignore them all.
 
 use super::*;
 
 impl App {
-    /// `FRECOV_DEMO_SCAN=quick|deep|image`: start that scan once the source has opened.
+    /// `FRECOV_DEMO_SCAN=quick|lost|deep|image`: start that scan once the source has opened.
     /// Runs once per launch.
     pub(super) fn demo_scan(&mut self) {
         if !cfg!(debug_assertions) {
@@ -23,6 +23,7 @@ impl App {
         };
         let mode = match m.to_str() {
             Some("deep") => Mode::Deep,
+            Some("lost") => Mode::Lost,
             // image the source to FRECOV_DEMO_IMAGE
             Some("image") => {
                 self.image_path = std::env::var("FRECOV_DEMO_IMAGE").unwrap_or_default();
